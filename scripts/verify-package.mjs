@@ -336,6 +336,15 @@ try {
     ) {
       throw new Error('An exported package module has no runtime exports');
     }
+    for (const manifestPath of [
+      packageName + '/audio/music/manifest.json',
+      packageName + '/audio/effects/manifest.json',
+    ]) {
+      const { default: manifest } = await import(manifestPath, { with: { type: 'json' } });
+      if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
+        throw new Error('The packaged ' + manifestPath + ' did not decode to an object');
+      }
+    }
     const rootModule = modules[${rootSpecifierIndex}];
     if (
       typeof rootModule.isSoundCueId !== 'function' ||
