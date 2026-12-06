@@ -96,7 +96,8 @@ if (exportEntries.length === 0) {
 // declares as public contract — NOT one for every module src/index.ts
 // happens to re-export. mc-audio's docs/public-api.md declares none (the
 // contract is the flattened root export; test/public-api.test.ts snapshots
-// it), so `exports` keeps only ".". This check therefore verifies that
+// it), so `exports` declares no `./domain/*` subpath. This check therefore
+// verifies that
 // whatever `./domain/*` subpaths ARE declared are real (backed by an actual
 // src/index.ts re-export and pointed at the right dist path) — it does not
 // require completeness in the other direction.
@@ -183,9 +184,17 @@ if (targetPaths.size === 0) {
 
 const archiveEntryFor = (targetPath) =>
   `package/${targetPath.replace(/^\.\//, "")}`;
-const importSpecifiers = exportEntries.map(([subpath]) =>
-  subpath === "." ? packageName : `${packageName}${subpath.slice(1)}`,
-);
+// A wildcard export publishes a subtree of the packaged files rather than one
+// module a consumer imports by name, so its target is checked against the
+// archive entries and its specifier stays out of the module probes below.
+const isWildcardSubpath = (subpath) => subpath.includes("*");
+const wildcardArchivePrefix = (targetPath) =>
+  `package/${targetPath.slice(0, targetPath.indexOf("*")).replace(/^\.\//, "")}`;
+const importSpecifiers = exportEntries
+  .filter(([subpath]) => !isWildcardSubpath(subpath))
+  .map(([subpath]) =>
+    subpath === "." ? packageName : `${packageName}${subpath.slice(1)}`,
+  );
 // Domain modules whose entire declared surface is types: importing them at
 // runtime yields an empty module object, which is correct rather than a sign
 // of a broken export — but only relevant for entries that are actually
@@ -256,6 +265,13 @@ try {
       .filter(Boolean),
   );
   for (const targetPath of targetPaths) {
+    if (targetPath.includes("*")) {
+      const prefix = wildcardArchivePrefix(targetPath);
+      if (![...archiveEntries].some((entry) => entry.startsWith(prefix))) {
+        throw new Error(`Package archive is missing export target ${prefix}`);
+      }
+      continue;
+    }
     const archiveEntry = archiveEntryFor(targetPath);
     if (!archiveEntries.has(archiveEntry)) {
       throw new Error(
@@ -319,6 +335,15 @@ try {
       )
     ) {
       throw new Error('An exported package module has no runtime exports');
+    }
+    for (const manifestPath of [
+      packageName + '/audio/music/manifest.json',
+      packageName + '/audio/effects/manifest.json',
+    ]) {
+      const { default: manifest } = await import(manifestPath, { with: { type: 'json' } });
+      if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
+        throw new Error('The packaged ' + manifestPath + ' did not decode to an object');
+      }
     }
     const rootModule = modules[${rootSpecifierIndex}];
     if (
