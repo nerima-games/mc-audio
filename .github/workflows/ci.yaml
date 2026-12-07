@@ -28,6 +28,8 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      verify_outcome: ${{ steps.verify.outcome }}
 
     steps:
       - name: Checkout
@@ -63,6 +65,7 @@ jobs:
         run: nix develop --command pnpm install --frozen-lockfile
 
       - name: Verify
+        id: verify
         run: nix develop --command pnpm verify
 
       - name: Changeset status
@@ -113,14 +116,41 @@ jobs:
         with:
           persist-credentials: false
 
-      # No check is reported yet, so the site still sees this (mc-audio, ci)
-      # source. An audio/bgm/*, audio/event/* or audio/license/* check is added
-      # once a package test measures what its ID claims: the tests here check
-      # manifests, declared durations and checksums, not the recordings, and
-      # none of these IDs has an audit row in completion-criteria.md of
-      # mc-compose.
+      # The scope of each check is what test/audio-distribution.test.ts reads:
+      # the manifests, the declared durations in metadata.json, the checksums,
+      # the attribution and the generated credits. It does not decode a
+      # recording, judge instruments or melody, check that the game follows
+      # the cue mapping, or check that every shipped OGG appears in a manifest;
+      # the recordings are measured by mc-host-web (audio/recording/*). The
+      # verdict is the ci job's Verify step outcome, not the job's result: an
+      # Audit or Coverage failure leaves the rows passed.
       - name: Write status checks
-        run: echo '[]' > status-checks.json
+        env:
+          VERIFY_OUTCOME: ${{ needs.ci.outputs.verify_outcome }}
+        run: |
+          case "${VERIFY_OUTCOME}" in
+            success) verdict=pass; reason="" ;;
+            failure) verdict=fail; reason="pnpm verify（型検査・lint・単体テスト・音声の再生成比較）が失敗した。" ;;
+            *) verdict=unmeasurable; reason="pnpm verify まで到達せず測れなかった。" ;;
+          esac
+          jq -n --arg verdict "${verdict}" --arg reason "${reason}" \
+            --arg measuredAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+            (
+              ["day", "night", "cave", "underwater", "nether", "end", "creative", "title"]
+              | map({
+                  id: ("audio/bgm/" + .),
+                  title: ("BGM " + . + ": manifest の登録、長さ 60〜120 秒（metadata.json の記録値）、SHA-256 の一致")
+                })
+            ) + [
+              {id: "audio/event/cue-manifest", title: "効果音の cue: cue ごとの manifest の登録"},
+              {id: "audio/license/attribution", title: "ライセンス: manifest の項目ごとの出典・ライセンスと CREDITS.md の一致"}
+            ]
+            | map({
+                id, title, group: "audio", owner: "mc-audio",
+                verdict: $verdict, evidence: [],
+                testRef: {file: "test/audio-distribution.test.ts"}, measuredAt: $measuredAt
+              } + (if $reason == "" then {} else {reason: $reason} end))
+          ' > status-checks.json
 
       # Pinned to a commit, not a mutable tag.
       - name: Publish status
