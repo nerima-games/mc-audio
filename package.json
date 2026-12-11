@@ -32,6 +32,9 @@
     },
     "./audio/*": "./audio/*"
   },
+  "bin": {
+    "mc-audio-analyze": "./dist/analyze/analyze-audio.js"
+  },
   "files": [
     "audio",
     "dist",
@@ -50,9 +53,10 @@
   ],
   "scripts": {
     "audio:credits": "tsx scripts/audio/generate-credits.ts",
+    "audio:analyze": "tsx scripts/analyze-audio.ts",
     "audio:determinism": "node scripts/audio/verify-determinism.mjs",
     "typecheck": "tsc -p tsconfig.build.json --pretty false && tsc -p tsconfig.test.json --pretty false && tsc -p tsconfig.preview.json --pretty false",
-    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.release.json --pretty false",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.release.json --pretty false && tsc -p tsconfig.analyze.json --pretty false",
     "bench": "tsx scripts/bench-audio.ts",
     "lint": "oxlint --deny-warnings src test apps scripts && ast-grep scan",
     "lint:fix": "oxlint --fix src test apps scripts",

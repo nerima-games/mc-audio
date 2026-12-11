@@ -70,12 +70,24 @@ Nix を使わない場合は Node.js 24 以上と pnpm 11.24 以上（`corepack`
 | `pnpm test` | vitest（`@effect/vitest` の `it.effect`） |
 | `pnpm test:watch` | vitest watch |
 | `pnpm test:coverage` | カバレッジ計測（文・分岐・関数・行の閾値は各 100%。[docs/testing.md](./docs/testing.md) 参照） |
-| `pnpm build` | `scripts/clean-dist.mjs` で `dist/` を掃除してから `tsconfig.release.json` から declaration / source map 付きの `dist/` を生成 |
+| `pnpm build` | `scripts/clean-dist.mjs` で `dist/` を掃除してから `tsconfig.release.json` から declaration / source map 付きの `dist/` を生成し、続けて `tsconfig.analyze.json` で `mc-audio-analyze` を `dist/analyze/` に出力 |
 | `pnpm package:verify` | `pnpm build` してから `scripts/verify-package.mjs` でパッケージ境界を検証 |
 | `pnpm verify` | `typecheck && lint && test`（TEST_STANDARD §1 の 3 段。カバレッジと `package:verify` は CI の別 step） |
 
 依存境界（`@nerima-games/*` の import 制限）は `.oxlintrc.json` の `no-restricted-imports`（`error`）
 が担う。
+
+### 録音の解析
+
+`mc-audio-analyze <file> [--scenes t1,t2,...] [--min-period 16] [--max-silence 5]` は、ffmpeg で録音（WebM/Opus など）を 48 kHz ステレオの float に復号して JSON を stdout に出す。ffmpeg は PATH から探す（devShell に入っている）。解析が走れば終了コードは 0 で、判定は報告の `pass` を読む。復号に失敗した場合と引数の誤りは 1。リポジトリ内では `pnpm audio:analyze <file>`。実装は `scripts/audio-analysis.ts`（純関数のストリーミング解析器）と `scripts/analyze-audio.ts`（復号と CLI）。
+
+| 項目 | 定義 |
+| --- | --- |
+| 音量（LUFS） | ITU-R BS.1770-4 の K 特性を通した 100 ms ブロックのエネルギーから求める。`timeline` は 1 秒ごとの momentary（400 ms 窓）と short-term（3 s 窓、3 秒未満は null）。integrated は 400 ms 窓を 100 ms 刻みで並べ、絶対ゲート −70 LUFS と相対ゲート −10 LU の 2 段で絞る。完全な無音は null |
+| クリップ | 同じチャンネルで `|x| ≥ 0.999` が 3 サンプル以上続く区間を 1 回と数える（0 dBFS の正弦波の頂点は数えない）。0 なら pass |
+| 無音 | 100 ms ブロックの RMS が −60 dBFS 未満の連続区間のうち 1 秒以上を `intervals` に列挙する。最長が `--max-silence`（既定 5 秒）以下なら pass |
+| 繰り返しの周期 | 16384 サンプル窓・0.25 秒刻みのクロマ（110〜4000 Hz、12 半音）を時間平均で中心化し、ゼロ遅れで正規化した自己相関を取る。2 秒以上の遅れで最初に現れる極大のうち相関 0.5 以上のものの遅れが周期。`--min-period`（既定 16 秒）以上なら pass。極大が無ければ null で fail。探索する遅れは 120 秒未満に限る |
+| 場面の切り替え | クロマの新規性（各時刻の前 3 秒と後 3 秒の平均クロマのコサイン距離）が 0.25 以上の極大を曲の入れ替わりとみなす。`--scenes` の各時刻 t について、t から 5 秒以内に極大があれば pass。録音が短く前後 3 秒のクロマを確保できないために極大を見られない場合は、pass を false のまま `unverifiable` に理由を出して「未切替」と区別する |
 
 ### 構成
 
