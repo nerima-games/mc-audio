@@ -1,0 +1,8 @@
+{
+  // Emits the recording analyzer as the package's `mc-audio-analyze` bin. It runs
+  // under Node (spawns ffmpeg), so unlike the release project it has Node types,
+  // and it lands in dist/analyze/ rather than beside the browser-safe domain code.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "noEmit": false, "rootDir": "scripts", "outDir": "dist/analyze", "types": ["node"] },
+  "include": ["scripts/analyze-audio.ts", "scripts/audio-analysis.ts"]
+}

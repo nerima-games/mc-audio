@@ -76,6 +76,8 @@
                 pkgs.typescript-language-server
                 pkgs.oxlint
                 pkgs.ast-grep
+                # scripts/analyze-audio.ts decodes recordings through it.
+                pkgs.ffmpeg
               ];
 
             shellHook =

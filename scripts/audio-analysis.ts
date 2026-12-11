@@ -1,0 +1,500 @@
+/**
+ * Streaming recording analysis: loudness (ITU-R BS.1770-4 / EBU R128), clipping,
+ * silence, chroma repetition period and scene-change track swaps.
+ *
+ * The analyzer consumes interleaved 48 kHz stereo float PCM in arbitrary chunks
+ * so a 30 minute recording never has to sit in memory. Decoding lives in
+ * `analyze-audio.ts`; this module is pure and is tested with synthesized signals.
+ */
+
+export const SAMPLE_RATE = 48_000
+export const CHANNELS = 2
+
+/** Loudness and silence are measured on 100 ms blocks (BS.1770 gating hop). */
+const BLOCK_FRAMES = SAMPLE_RATE / 10
+const BLOCKS_PER_SECOND = 10
+/** A 400 ms momentary window is 4 blocks; a 3 s short-term window is 30. */
+const MOMENTARY_BLOCKS = 4
+const SHORT_TERM_BLOCKS = 30
+const ABSOLUTE_GATE_LUFS = -70
+const RELATIVE_GATE_LU = 10
+const LUFS_OFFSET = -0.691
+
+/** Samples at or beyond this magnitude count as being at full scale. */
+const CLIP_LEVEL = 0.999
+/** A single full-scale peak (a sine at 0 dBFS) is not clipping; a flat top is. */
+const CLIP_MIN_RUN = 3
+
+const SILENCE_THRESHOLD_DBFS = -60
+const SILENCE_REPORT_MIN_SEC = 1
+
+const FRAME_SIZE = 16_384
+const FRAME_HOP = 12_000
+const CHROMA_HOP_SEC = FRAME_HOP / SAMPLE_RATE
+const CHROMA_MIN_HZ = 110
+const CHROMA_MAX_HZ = 4000
+const PITCH_CLASSES = 12
+const MIN_PERIOD_SEC = 2
+const MAX_PERIOD_SEC = 120
+/** Normalized chroma autocorrelation a lag must reach to count as a repeat. */
+const PERIOD_PEAK_MIN = 0.5
+
+/** Half-width of each side of the chroma novelty comparison. */
+const NOVELTY_HALF_WINDOW_FRAMES = 12
+const NOVELTY_PEAK_MIN = 0.25
+/** The product rule: the track swap starts within this long after the scene is observed. */
+export const SCENE_SWAP_WINDOW_SEC = 5
+
+export type AnalysisOptions = {
+  /** Times (seconds) at which `audio.scene` was observed. */
+  readonly sceneTimesSec?: ReadonlyArray<number>
+  /** The first chroma autocorrelation peak must be at least this far from zero lag. */
+  readonly minPeriodSec?: number
+  /** The longest tolerated run below the silence threshold. */
+  readonly maxSilenceSec?: number
+}
+
+export type LoudnessPoint = {
+  readonly timeSec: number
+  readonly momentaryLufs: number | null
+  readonly shortTermLufs: number | null
+}
+
+export type SilenceInterval = {
+  readonly startSec: number
+  readonly endSec: number
+  readonly durationSec: number
+}
+
+export type SceneChange = {
+  readonly sceneTimeSec: number
+  /** Time of the chroma novelty peak inside the swap window, or null when none qualifies. */
+  readonly swapAtSec: number | null
+  readonly pass: boolean
+}
+
+export type AnalysisReport = {
+  readonly durationSec: number
+  readonly loudness: {
+    readonly integratedLufs: number | null
+    readonly timeline: ReadonlyArray<LoudnessPoint>
+  }
+  readonly clipping: { readonly count: number; readonly pass: boolean }
+  readonly silence: {
+    readonly thresholdDbfs: number
+    readonly intervals: ReadonlyArray<SilenceInterval>
+    readonly longestSec: number
+    readonly maxSec: number
+    readonly pass: boolean
+  }
+  readonly repetition: {
+    readonly periodSec: number | null
+    readonly correlation: number | null
+    readonly minSec: number
+    readonly pass: boolean
+  }
+  readonly sceneChanges: ReadonlyArray<SceneChange>
+  readonly pass: boolean
+}
+
+export type Analyzer = {
+  /** Interleaved stereo samples; a chunk must hold whole frames (a multiple of two samples). */
+  readonly push: (samples: Float32Array) => void
+  readonly finish: () => AnalysisReport
+}
+
+type Biquad = { readonly b: readonly [number, number, number]; readonly a: readonly [number, number] }
+
+// BS.1770-4 K-weighting at 48 kHz: a high shelf followed by a high pass.
+const K_SHELF: Biquad = {
+  b: [1.53512485958697, -2.69169618940638, 1.19839281085285],
+  a: [-1.69065929318241, 0.73248077421585],
+}
+const K_HIGH_PASS: Biquad = {
+  b: [1, -2, 1],
+  a: [-1.99004745483398, 0.99007225036621],
+}
+
+type BiquadState = { z1: number; z2: number }
+
+const stepBiquad = (filter: Biquad, state: BiquadState, input: number): number => {
+  const output = filter.b[0] * input + state.z1
+  state.z1 = filter.b[1] * input - filter.a[0] * output + state.z2
+  state.z2 = filter.b[2] * input - filter.a[1] * output
+  return output
+}
+
+const toLufs = (meanSquare: number): number | null =>
+  meanSquare > 0 ? LUFS_OFFSET + 10 * Math.log10(meanSquare) : null
+
+const mean = (values: ReadonlyArray<number>, from: number, to: number): number => {
+  let sum = 0
+  for (let index = from; index < to; index += 1) {
+    sum += values[index] ?? 0
+  }
+  return sum / (to - from)
+}
+
+const round = (value: number, digits: number): number => {
+  const scale = 10 ** digits
+  return Math.round(value * scale) / scale
+}
+
+const roundOrNull = (value: number | null, digits: number): number | null =>
+  value === null ? null : round(value, digits)
+
+/** In-place radix-2 FFT over parallel real and imaginary arrays. */
+const fft = (re: Float64Array, im: Float64Array, cos: Float64Array, sin: Float64Array): void => {
+  const size = re.length
+  // Bit-reversal permutation: `reversed` follows `index` with its bits mirrored,
+  // advanced by a reversed increment (no bitwise operators).
+  for (let index = 1, reversed = 0; index < size; index += 1) {
+    let bit = size / 2
+    while (reversed >= bit) {
+      reversed -= bit
+      bit /= 2
+    }
+    reversed += bit
+    if (index < reversed) {
+      const realTemp = re[index] ?? 0
+      re[index] = re[reversed] ?? 0
+      re[reversed] = realTemp
+      const imagTemp = im[index] ?? 0
+      im[index] = im[reversed] ?? 0
+      im[reversed] = imagTemp
+    }
+  }
+  for (let length = 2; length <= size; length *= 2) {
+    const half = length / 2
+    const stride = size / length
+    for (let start = 0; start < size; start += length) {
+      for (let offset = 0; offset < half; offset += 1) {
+        const twiddleCos = cos[offset * stride] ?? 0
+        const twiddleSin = sin[offset * stride] ?? 0
+        const upper = start + offset
+        const lower = upper + half
+        const lowerRe = re[lower] ?? 0
+        const lowerIm = im[lower] ?? 0
+        const productRe = lowerRe * twiddleCos - lowerIm * twiddleSin
+        const productIm = lowerRe * twiddleSin + lowerIm * twiddleCos
+        const upperRe = re[upper] ?? 0
+        const upperIm = im[upper] ?? 0
+        re[lower] = upperRe - productRe
+        im[lower] = upperIm - productIm
+        re[upper] = upperRe + productRe
+        im[upper] = upperIm + productIm
+      }
+    }
+  }
+}
+
+const dot = (left: Float64Array, right: Float64Array): number => {
+  let sum = 0
+  for (let index = 0; index < left.length; index += 1) {
+    sum += (left[index] ?? 0) * (right[index] ?? 0)
+  }
+  return sum
+}
+
+const cosineDistance = (left: Float64Array, right: Float64Array): number => {
+  const leftNorm = Math.sqrt(dot(left, left))
+  const rightNorm = Math.sqrt(dot(right, right))
+  if (leftNorm === 0 || rightNorm === 0) {
+    return leftNorm === rightNorm ? 0 : 1
+  }
+  return 1 - dot(left, right) / (leftNorm * rightNorm)
+}
+
+const meanVector = (vectors: ReadonlyArray<Float64Array>, from: number, to: number): Float64Array => {
+  const result = new Float64Array(PITCH_CLASSES)
+  for (let index = from; index < to; index += 1) {
+    const vector = vectors[index]
+    if (vector !== undefined) {
+      for (let pitchClass = 0; pitchClass < PITCH_CLASSES; pitchClass += 1) {
+        result[pitchClass] = (result[pitchClass] ?? 0) + (vector[pitchClass] ?? 0) / (to - from)
+      }
+    }
+  }
+  return result
+}
+
+/**
+ * Chroma autocorrelation: subtract the mean chroma so a static spectrum does not
+ * correlate with itself at every lag, then normalize by the zero-lag energy.
+ * Returns the first local maximum at or beyond `MIN_PERIOD_SEC` that reaches
+ * `PERIOD_PEAK_MIN`.
+ */
+const firstChromaPeriod = (
+  chroma: ReadonlyArray<Float64Array>,
+): { readonly periodSec: number; readonly correlation: number } | null => {
+  const frames = chroma.length
+  const maxLag = Math.min(Math.floor(MAX_PERIOD_SEC / CHROMA_HOP_SEC), Math.floor(frames / 2))
+  const minLag = Math.ceil(MIN_PERIOD_SEC / CHROMA_HOP_SEC)
+  if (maxLag <= minLag) {
+    return null
+  }
+  const centroid = meanVector(chroma, 0, frames)
+  const centered = chroma.map((vector) => vector.map((value, pitchClass) => value - (centroid[pitchClass] ?? 0)))
+  let energy = 0
+  for (const vector of centered) {
+    energy += dot(vector, vector)
+  }
+  if (energy < 1e-9) {
+    return null
+  }
+  const zeroLag = energy / frames
+  const correlationAt = (lag: number): number => {
+    let sum = 0
+    for (let index = 0; index + lag < frames; index += 1) {
+      const left = centered[index]
+      const right = centered[index + lag]
+      if (left !== undefined && right !== undefined) {
+        sum += dot(left, right)
+      }
+    }
+    return sum / (frames - lag) / zeroLag
+  }
+  let previous = correlationAt(minLag - 1)
+  let current = correlationAt(minLag)
+  for (let lag = minLag; lag < maxLag; lag += 1) {
+    const next = correlationAt(lag + 1)
+    if (current > previous && current >= next && current >= PERIOD_PEAK_MIN) {
+      return { periodSec: lag * CHROMA_HOP_SEC, correlation: current }
+    }
+    previous = current
+    current = next
+  }
+  return null
+}
+
+/** Cosine distance between the mean chroma of the 3 s before and after each frame. */
+const chromaNovelty = (chroma: ReadonlyArray<Float64Array>): ReadonlyArray<number | null> =>
+  chroma.map((_, index) =>
+    index < NOVELTY_HALF_WINDOW_FRAMES || index + NOVELTY_HALF_WINDOW_FRAMES > chroma.length
+      ? null
+      : cosineDistance(
+          meanVector(chroma, index - NOVELTY_HALF_WINDOW_FRAMES, index),
+          meanVector(chroma, index, index + NOVELTY_HALF_WINDOW_FRAMES),
+        ),
+  )
+
+const noveltyPeakTimes = (novelty: ReadonlyArray<number | null>, frameTimeSec: (index: number) => number): ReadonlyArray<number> => {
+  const peaks: Array<number> = []
+  for (let index = 1; index < novelty.length - 1; index += 1) {
+    const left = novelty[index - 1]
+    const here = novelty[index]
+    const right = novelty[index + 1]
+    if (
+      typeof left === 'number' &&
+      typeof here === 'number' &&
+      typeof right === 'number' &&
+      here >= NOVELTY_PEAK_MIN &&
+      here > left &&
+      here >= right
+    ) {
+      peaks.push(frameTimeSec(index))
+    }
+  }
+  return peaks
+}
+
+export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
+  const minPeriodSec = options.minPeriodSec ?? 16
+  const maxSilenceSec = options.maxSilenceSec ?? 5
+  const sceneTimesSec = options.sceneTimesSec ?? []
+
+  // Loudness, silence and clipping state.
+  const shelf: Array<BiquadState> = [{ z1: 0, z2: 0 }, { z1: 0, z2: 0 }]
+  const highPass: Array<BiquadState> = [{ z1: 0, z2: 0 }, { z1: 0, z2: 0 }]
+  const blockWeighted: Array<number> = []
+  const blockPlain: Array<number> = []
+  let blockFill = 0
+  let weightedSum = 0
+  let plainSum = 0
+  let clipCount = 0
+  const clipRun = [0, 0]
+  let frameCount = 0
+
+  // Chroma state: mono samples not yet consumed by a frame.
+  const chroma: Array<Float64Array> = []
+  let monoCarry = new Float32Array(0)
+  const window = new Float64Array(FRAME_SIZE)
+  const twiddleCos = new Float64Array(FRAME_SIZE / 2)
+  const twiddleSin = new Float64Array(FRAME_SIZE / 2)
+  for (let index = 0; index < FRAME_SIZE; index += 1) {
+    window[index] = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / FRAME_SIZE)
+  }
+  for (let index = 0; index < FRAME_SIZE / 2; index += 1) {
+    twiddleCos[index] = Math.cos((2 * Math.PI * index) / FRAME_SIZE)
+    twiddleSin[index] = -Math.sin((2 * Math.PI * index) / FRAME_SIZE)
+  }
+  const binPitchClass = new Int8Array(FRAME_SIZE / 2).fill(-1)
+  for (let bin = 1; bin < FRAME_SIZE / 2; bin += 1) {
+    const hz = (bin * SAMPLE_RATE) / FRAME_SIZE
+    if (hz >= CHROMA_MIN_HZ && hz <= CHROMA_MAX_HZ) {
+      binPitchClass[bin] = ((Math.round(12 * Math.log2(hz / 440)) % PITCH_CLASSES) + 9 + PITCH_CLASSES) % PITCH_CLASSES
+    }
+  }
+  const frameRe = new Float64Array(FRAME_SIZE)
+  const frameIm = new Float64Array(FRAME_SIZE)
+
+  const chromaFrame = (samples: Float32Array, offset: number): Float64Array => {
+    for (let index = 0; index < FRAME_SIZE; index += 1) {
+      frameRe[index] = (samples[offset + index] ?? 0) * (window[index] ?? 0)
+      frameIm[index] = 0
+    }
+    fft(frameRe, frameIm, twiddleCos, twiddleSin)
+    const vector = new Float64Array(PITCH_CLASSES)
+    for (let bin = 1; bin < FRAME_SIZE / 2; bin += 1) {
+      const pitchClass = binPitchClass[bin] ?? -1
+      if (pitchClass >= 0) {
+        vector[pitchClass] = (vector[pitchClass] ?? 0) + Math.hypot(frameRe[bin] ?? 0, frameIm[bin] ?? 0)
+      }
+    }
+    const norm = Math.sqrt(dot(vector, vector))
+    return norm > 0 ? vector.map((value) => value / norm) : vector
+  }
+
+  const consumeMono = (mono: Float32Array): void => {
+    const merged = new Float32Array(monoCarry.length + mono.length)
+    merged.set(monoCarry)
+    merged.set(mono, monoCarry.length)
+    let offset = 0
+    while (offset + FRAME_SIZE <= merged.length) {
+      chroma.push(chromaFrame(merged, offset))
+      offset += FRAME_HOP
+    }
+    // Keep everything from the next frame start; the hop is smaller than the
+    // frame, so the tail that is kept is at most FRAME_SIZE samples.
+    const keepFrom = Math.min(offset, merged.length)
+    monoCarry = merged.slice(keepFrom)
+  }
+
+  const push = (samples: Float32Array): void => {
+    const frames = Math.floor(samples.length / CHANNELS)
+    const mono = new Float32Array(frames)
+    for (let frame = 0; frame < frames; frame += 1) {
+      let monoSum = 0
+      for (let channel = 0; channel < CHANNELS; channel += 1) {
+        const sample = samples[frame * CHANNELS + channel] ?? 0
+        monoSum += sample
+        const shelfState = shelf[channel]
+        const highPassState = highPass[channel]
+        if (shelfState !== undefined && highPassState !== undefined) {
+          const weighted = stepBiquad(K_HIGH_PASS, highPassState, stepBiquad(K_SHELF, shelfState, sample))
+          weightedSum += weighted * weighted
+        }
+        plainSum += sample * sample
+        if (Math.abs(sample) >= CLIP_LEVEL) {
+          clipRun[channel] = (clipRun[channel] ?? 0) + 1
+          if (clipRun[channel] === CLIP_MIN_RUN) {
+            clipCount += 1
+          }
+        } else {
+          clipRun[channel] = 0
+        }
+      }
+      mono[frame] = monoSum / CHANNELS
+      blockFill += 1
+      if (blockFill === BLOCK_FRAMES) {
+        blockWeighted.push(weightedSum / BLOCK_FRAMES)
+        blockPlain.push(plainSum / BLOCK_FRAMES / CHANNELS)
+        blockFill = 0
+        weightedSum = 0
+        plainSum = 0
+      }
+    }
+    frameCount += frames
+    consumeMono(mono)
+  }
+
+  const finish = (): AnalysisReport => {
+    const durationSec = frameCount / SAMPLE_RATE
+
+    // Loudness timeline, one point per second, from complete blocks only.
+    const timeline: Array<LoudnessPoint> = []
+    for (let end = BLOCKS_PER_SECOND; end <= blockWeighted.length; end += BLOCKS_PER_SECOND) {
+      timeline.push({
+        timeSec: end / BLOCKS_PER_SECOND,
+        momentaryLufs: roundOrNull(toLufs(mean(blockWeighted, end - MOMENTARY_BLOCKS, end)), 1),
+        shortTermLufs:
+          end >= SHORT_TERM_BLOCKS ? roundOrNull(toLufs(mean(blockWeighted, end - SHORT_TERM_BLOCKS, end)), 1) : null,
+      })
+    }
+
+    // Integrated loudness: two-stage gating over 400 ms windows at a 100 ms hop.
+    const windows: Array<number> = []
+    for (let end = MOMENTARY_BLOCKS; end <= blockWeighted.length; end += 1) {
+      windows.push(mean(blockWeighted, end - MOMENTARY_BLOCKS, end))
+    }
+    const aboveAbsolute = windows.filter((energy) => {
+      const lufs = toLufs(energy)
+      return lufs !== null && lufs > ABSOLUTE_GATE_LUFS
+    })
+    const relativeGate =
+      aboveAbsolute.length === 0 ? null : (toLufs(mean(aboveAbsolute, 0, aboveAbsolute.length)) ?? 0) - RELATIVE_GATE_LU
+    const gated = aboveAbsolute.filter((energy) => {
+      const lufs = toLufs(energy)
+      return lufs !== null && relativeGate !== null && lufs > relativeGate
+    })
+    const integratedLufs = gated.length === 0 ? null : roundOrNull(toLufs(mean(gated, 0, gated.length)), 1)
+
+    // Silence: 100 ms blocks whose unweighted RMS is below the threshold.
+    const silenceEnergy = 10 ** (SILENCE_THRESHOLD_DBFS / 10)
+    const intervals: Array<SilenceInterval> = []
+    let runStart: number | null = null
+    for (let index = 0; index <= blockPlain.length; index += 1) {
+      const silent = index < blockPlain.length && (blockPlain[index] ?? 0) < silenceEnergy
+      if (silent && runStart === null) {
+        runStart = index
+      } else if (!silent && runStart !== null) {
+        const durationOfRun = (index - runStart) / BLOCKS_PER_SECOND
+        if (durationOfRun >= SILENCE_REPORT_MIN_SEC) {
+          intervals.push({
+            startSec: runStart / BLOCKS_PER_SECOND,
+            endSec: index / BLOCKS_PER_SECOND,
+            durationSec: round(durationOfRun, 1),
+          })
+        }
+        runStart = null
+      }
+    }
+    const longestSec = intervals.reduce((longest, interval) => Math.max(longest, interval.durationSec), 0)
+
+    const period = firstChromaPeriod(chroma)
+    const repetitionPass = period !== null && period.periodSec >= minPeriodSec
+
+    // A chroma frame is stamped at its centre.
+    const frameTimeSec = (index: number): number => (index * FRAME_HOP + FRAME_SIZE / 2) / SAMPLE_RATE
+    const peaks = noveltyPeakTimes(chromaNovelty(chroma), frameTimeSec)
+    const sceneChanges = sceneTimesSec.map((sceneTimeSec): SceneChange => {
+      const swapAtSec = peaks.find((time) => time >= sceneTimeSec && time <= sceneTimeSec + SCENE_SWAP_WINDOW_SEC) ?? null
+      return { sceneTimeSec, swapAtSec: roundOrNull(swapAtSec, 2), pass: swapAtSec !== null }
+    })
+
+    const clipping = { count: clipCount, pass: clipCount === 0 }
+    const silence = {
+      thresholdDbfs: SILENCE_THRESHOLD_DBFS,
+      intervals,
+      longestSec,
+      maxSec: maxSilenceSec,
+      pass: longestSec <= maxSilenceSec,
+    }
+    return {
+      durationSec: round(durationSec, 2),
+      loudness: { integratedLufs, timeline },
+      clipping,
+      silence,
+      repetition: {
+        periodSec: roundOrNull(period?.periodSec ?? null, 2),
+        correlation: roundOrNull(period?.correlation ?? null, 3),
+        minSec: minPeriodSec,
+        pass: repetitionPass,
+      },
+      sceneChanges,
+      pass: clipping.pass && silence.pass && repetitionPass && sceneChanges.every((change) => change.pass),
+    }
+  }
+
+  return { push, finish }
+}

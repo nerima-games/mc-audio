@@ -280,6 +280,18 @@ try {
     }
   }
 
+  const binTargets = Object.values(manifest.bin ?? {});
+  if (binTargets.length === 0) {
+    throw new Error("package.json must declare the mc-audio-analyze bin");
+  }
+  for (const binTarget of binTargets) {
+    if (!archiveEntries.has(archiveEntryFor(binTarget))) {
+      throw new Error(
+        `Package archive is missing bin target ${archiveEntryFor(binTarget)}`,
+      );
+    }
+  }
+
   await writeFile(
     join(consumerDirectory, "package.json"),
     `${JSON.stringify(
@@ -426,6 +438,33 @@ try {
     cwd: consumerDirectory,
     timeoutMs: 30_000,
   });
+
+  // The installed bin must decode a real WebM/Opus file through ffmpeg and
+  // report on it. ffmpeg comes from the devShell, which CI enters with
+  // nix develop.
+  const recording = join(consumerDirectory, "probe.webm");
+  run(
+    "ffmpeg",
+    [
+      "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=997:duration=3",
+      "-ac", "2", "-c:a", "libopus", recording,
+    ],
+    { cwd: consumerDirectory, timeoutMs: 30_000 },
+  );
+  const analysis = JSON.parse(
+    capture(join(consumerDirectory, "node_modules", ".bin", "mc-audio-analyze"), [recording], {
+      cwd: consumerDirectory,
+      timeoutMs: 60_000,
+    }),
+  );
+  if (
+    !(analysis.durationSec > 2.9 && analysis.durationSec < 3.2) ||
+    typeof analysis.loudness?.integratedLufs !== "number" ||
+    analysis.clipping?.pass !== true
+  ) {
+    throw new Error("The installed mc-audio-analyze bin returned an invalid report");
+  }
+  console.log(`verified ${packageName} mc-audio-analyze bin`);
 
   const typeConsumerSource = `
 ${typeConsumerSubpathImports}
