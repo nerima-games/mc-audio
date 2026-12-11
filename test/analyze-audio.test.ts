@@ -238,6 +238,31 @@ describe('scene changes', () => {
   })
 })
 
+describe('scene times the recording cannot judge', () => {
+  it('fails with a reason when too little chroma follows the scene time', () => {
+    const [late] = analyze(sceneSwap(), { sceneTimesSec: [58] }).sceneChanges
+
+    expect(late?.pass).toBe(false)
+    expect(late?.swapAtSec).toBeNull()
+    expect(late?.unverifiable).toContain('follow')
+  })
+
+  it('fails with a reason when too little chroma precedes the scene time', () => {
+    const [early] = analyze(sceneSwap(), { sceneTimesSec: [1] }).sceneChanges
+
+    expect(early?.pass).toBe(false)
+    expect(early?.unverifiable).toContain('precede')
+  })
+
+  it('does not call a judgeable no-swap unverifiable', () => {
+    expect(analyze(sceneSwap(), { sceneTimesSec: [10] }).sceneChanges[0]?.unverifiable).toBeNull()
+  })
+
+  it('reports a recording too short for any comparison', () => {
+    expect(analyze(render(2, tone(69, 0.2)), { sceneTimesSec: [0] }).sceneChanges[0]?.unverifiable).toContain('too short')
+  })
+})
+
 describe('streaming', () => {
   it('gives the same report however the input is chunked', () => {
     const pcm = sceneSwap()

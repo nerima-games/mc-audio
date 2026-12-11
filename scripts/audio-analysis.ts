@@ -71,6 +71,11 @@ export type SceneChange = {
   /** Time of the chroma novelty peak inside the swap window, or null when none qualifies. */
   readonly swapAtSec: number | null
   readonly pass: boolean
+  /**
+   * Why a failing verdict is not evidence of "no swap": the recording does not
+   * hold enough chroma around the scene time to see one. `pass` stays false.
+   */
+  readonly unverifiable: string | null
 }
 
 export type AnalysisReport = {
@@ -466,10 +471,35 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
 
     // A chroma frame is stamped at its centre.
     const frameTimeSec = (index: number): number => (index * FRAME_HOP + FRAME_SIZE / 2) / SAMPLE_RATE
-    const peaks = noveltyPeakTimes(chromaNovelty(chroma), frameTimeSec)
+    const novelty = chromaNovelty(chroma)
+    const peaks = noveltyPeakTimes(novelty, frameTimeSec)
+    // A peak needs a valid novelty value on both sides, so only the span between
+    // the first and last valid frames (exclusive) can show one.
+    const judgeable = novelty.flatMap((value, index) => (value === null ? [] : [index]))
+    const firstJudgeable = judgeable[0]
+    const lastJudgeable = judgeable.at(-1)
+    const judgeableFromSec = firstJudgeable === undefined ? null : frameTimeSec(firstJudgeable + 1)
+    const judgeableToSec = lastJudgeable === undefined ? null : frameTimeSec(lastJudgeable - 1)
+    const unverifiableReason = (sceneTimeSec: number): string | null => {
+      if (judgeableFromSec === null || judgeableToSec === null || judgeableFromSec > judgeableToSec) {
+        return 'the recording is too short to compare the chroma before and after any time'
+      }
+      if (sceneTimeSec < judgeableFromSec) {
+        return `fewer than ${String(NOVELTY_HALF_WINDOW_FRAMES * CHROMA_HOP_SEC)} s of chroma precede the scene time`
+      }
+      if (sceneTimeSec + SCENE_SWAP_WINDOW_SEC > judgeableToSec) {
+        return `fewer than ${String(NOVELTY_HALF_WINDOW_FRAMES * CHROMA_HOP_SEC)} s of chroma follow the end of the ${String(SCENE_SWAP_WINDOW_SEC)} s swap window`
+      }
+      return null
+    }
     const sceneChanges = sceneTimesSec.map((sceneTimeSec): SceneChange => {
       const swapAtSec = peaks.find((time) => time >= sceneTimeSec && time <= sceneTimeSec + SCENE_SWAP_WINDOW_SEC) ?? null
-      return { sceneTimeSec, swapAtSec: roundOrNull(swapAtSec, 2), pass: swapAtSec !== null }
+      return {
+        sceneTimeSec,
+        swapAtSec: roundOrNull(swapAtSec, 2),
+        pass: swapAtSec !== null,
+        unverifiable: swapAtSec === null ? unverifiableReason(sceneTimeSec) : null,
+      }
     })
 
     const clipping = { count: clipCount, pass: clipCount === 0 }
