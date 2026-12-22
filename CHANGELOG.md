@@ -1,5 +1,15 @@
 # @nerima-games/mc-audio
 
+## 0.8.0
+
+### Minor Changes
+
+- Add the `mc-audio-analyze` bin. It decodes a recording with ffmpeg and prints a JSON report: the LUFS timeline and integrated loudness, clip count, silent intervals, the first chroma autocorrelation peak (repetition period), and whether the music swapped within 5 seconds of each observed `audio.scene` time.
+
+- Add `oscillatorNodes` to `WebAudioReport`: the number of OscillatorNodes the oscillator fallback has created since the backend was constructed. The count is cumulative, so an ended tone still counts, and it stays 0 while playback uses decoded samples. The QA audio surface reads it through `report`.
+
+- Publish the packaged `audio/` tree through `exports` (`"./audio/*": "./audio/*"`) so consumers can resolve `audio/music/manifest.json` and `audio/effects/manifest.json` by package subpath instead of reaching into the installed directory.
+
 ## 0.7.0
 
 ### Minor Changes
