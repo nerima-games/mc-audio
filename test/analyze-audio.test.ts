@@ -427,13 +427,11 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       expect((await judge(swapped, 20, ['day', 'night']))?.pass).toBe(false)
     })
 
-    it('says why it cannot judge a scene time too close to either end', async () => {
-      for (const sceneTimeSec of [1, 28]) {
-        const change = await judge(swapped, sceneTimeSec, ['day', 'night'])
+    it.each([1, 28])('says why it cannot judge a scene time at %i s, too close to an end', async (sceneTimeSec) => {
+      const change = await judge(swapped, sceneTimeSec, ['day', 'night'])
 
-        expect(change?.pass).toBe(false)
-        expect(change?.unverifiable).toContain('does not cover')
-      }
+      expect(change?.pass).toBe(false)
+      expect(change?.unverifiable).toContain('does not cover')
     })
 
     it('rejects a track the package does not ship', async () => {
