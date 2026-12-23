@@ -381,26 +381,35 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
     let swapped = ''
     let kept = ''
 
-    /** 30 s of music under rain at its cue gain; `trackAt` picks the music. */
-    const underRain = (trackAt: (timeSec: number) => Float32Array): Float32Array =>
+    const at = (track: Float32Array, frame: number): number => track[frame % track.length] ?? 0
+
+    /**
+     * 30 s under rain at its cue gain. Day music crossfades into `next` over the
+     * game's 2 s, starting at 16 s.
+     */
+    const underRain = (next: Float32Array): Float32Array =>
       render(30, (timeSec) => {
         const frame = Math.round(timeSec * SAMPLE_RATE)
-        const music = trackAt(timeSec)
-        return (music[frame % music.length] ?? 0) + 0.16 * (rain[frame % rain.length] ?? 0)
+        const mix = Math.min(1, Math.max(0, (timeSec - 16) / 2))
+        return (1 - mix) * at(day, frame) + mix * at(next, frame) + 0.16 * at(rain, frame)
       })
 
     beforeAll(async () => {
       day = bundled('music/day')
       night = bundled('music/night')
       rain = bundled('effects/generated/rainAmbient')
-      swapped = await encodeWebm('swapped', underRain((t) => (t < 16 ? day : night)))
-      kept = await encodeWebm('kept', underRain(() => day))
+      swapped = await encodeWebm('swapped', underRain(night))
+      kept = await encodeWebm('kept', underRain(day))
     })
 
     const judge = async (webm: string, sceneTimeSec: number, sceneTracks: ReadonlyArray<string>) => {
       const report = await analyzeFile(webm, { sceneTimesSec: [sceneTimeSec], sceneTracks })
       return report.sceneChanges[0]
     }
+
+    it('passes a swap that starts just inside five seconds', async () => {
+      expect((await judge(swapped, 11.5, ['day', 'night']))?.pass).toBe(true)
+    })
 
     it('passes the expected swap', async () => {
       const change = await judge(swapped, 15, ['day', 'night'])

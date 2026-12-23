@@ -49,11 +49,11 @@ export const SCENE_SWAP_WINDOW_SEC = 5
 const MATCH_DECIMATION = 6
 const MATCH_WINDOW_SEC = 3
 /**
- * A window reaches `TRACK_MATCH_MIN` only when about two thirds of it is the
- * expected track, so starting it here puts the latest passing swap close to
- * `SCENE_SWAP_WINDOW_SEC` after the scene time.
+ * The game crossfades tracks over 2 s. A swap starting at the end of the swap
+ * window still gives a match window starting there about `TRACK_MATCH_MIN`,
+ * and a later one does not.
  */
-const MATCH_AFTER_START_SEC = SCENE_SWAP_WINDOW_SEC - 1
+const MATCH_AFTER_START_SEC = SCENE_SWAP_WINDOW_SEC
 /** Normalized cross-correlation a window must reach to count as playing a track. */
 const TRACK_MATCH_MIN = 0.8
 
