@@ -79,7 +79,7 @@ Nix を使わない場合は Node.js 24 以上と pnpm 11.24 以上（`corepack`
 
 ### 録音の解析
 
-`mc-audio-analyze <file> [--scenes t1,t2,...] [--min-period 16] [--max-silence 5]` は、ffmpeg で録音（WebM/Opus など）を 48 kHz ステレオの float に復号して JSON を stdout に出す。ffmpeg は PATH から探す（devShell に入っている）。解析が走れば終了コードは 0 で、判定は報告の `pass` を読む。復号に失敗した場合と引数の誤りは 1。リポジトリ内では `pnpm audio:analyze <file>`。実装は `scripts/audio-analysis.ts`（純関数のストリーミング解析器）と `scripts/analyze-audio.ts`（復号と CLI）。
+`mc-audio-analyze <file> [--scenes t1,t2,...] [--scene-tracks day,night,...] [--min-period 16] [--max-silence 5]` は、ffmpeg で録音（WebM/Opus など）を 48 kHz ステレオの float に復号して JSON を stdout に出す。ffmpeg は PATH から探す（devShell に入っている）。解析が走れば終了コードは 0 で、判定は報告の `pass` を読む。復号に失敗した場合と引数の誤りは 1。リポジトリ内では `pnpm audio:analyze <file>`。実装は `scripts/audio-analysis.ts`（純関数のストリーミング解析器）と `scripts/analyze-audio.ts`（復号と CLI）。
 
 | 項目 | 定義 |
 | --- | --- |
@@ -88,6 +88,7 @@ Nix を使わない場合は Node.js 24 以上と pnpm 11.24 以上（`corepack`
 | 無音 | 100 ms ブロックの RMS が −60 dBFS 未満の連続区間のうち 1 秒以上を `intervals` に列挙する。最長が `--max-silence`（既定 5 秒）以下なら pass |
 | 繰り返しの周期 | 16384 サンプル窓・0.25 秒刻みのクロマ（110〜4000 Hz、12 半音）を時間平均で中心化し、ゼロ遅れで正規化した自己相関を取る。2 秒以上の遅れで最初に現れる極大のうち相関 0.5 以上のものの遅れが周期。`--min-period`（既定 16 秒）以上なら pass。極大が無ければ null で fail。探索する遅れは 120 秒未満に限る |
 | 場面の切り替え | クロマの新規性（各時刻の前 3 秒と後 3 秒の平均クロマのコサイン距離）が 0.25 以上の極大を曲の入れ替わりとみなす。`--scenes` の各時刻 t について、t から 5 秒以内に極大があれば pass。録音が短く前後 3 秒のクロマを確保できないために極大を見られない場合は、pass を false のまま `unverifiable` に理由を出して「未切替」と区別する |
+| 曲の照合 | `--scene-tracks` に「開始時の曲、各時刻の後の曲」を `--scenes` より 1 つ多く渡すと、合否はクロマではなく同梱の曲（`audio/music/<名前>.ogg`）との正規化相互相関で決める。t の前 3 秒が前の曲、t+4 から t+7 秒が後の曲とそれぞれ 0.8 以上で一致すれば pass。`swapAtSec` はクロマの極大のまま参考値として残る。録音がこの範囲を含まなければ `unverifiable` に理由を出す |
 
 ### 構成
 

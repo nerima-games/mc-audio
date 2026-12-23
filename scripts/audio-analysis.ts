@@ -45,9 +45,27 @@ const NOVELTY_PEAK_MIN = 0.25
 /** The product rule: the track swap starts within this long after the scene is observed. */
 export const SCENE_SWAP_WINDOW_SEC = 5
 
+/** Track matching averages this many samples into one (48 kHz to 8 kHz). */
+const MATCH_DECIMATION = 6
+const MATCH_WINDOW_SEC = 3
+/**
+ * A window reaches `TRACK_MATCH_MIN` only when about two thirds of it is the
+ * expected track, so starting it here puts the latest passing swap close to
+ * `SCENE_SWAP_WINDOW_SEC` after the scene time.
+ */
+const MATCH_AFTER_START_SEC = SCENE_SWAP_WINDOW_SEC - 1
+/** Normalized cross-correlation a window must reach to count as playing a track. */
+const TRACK_MATCH_MIN = 0.8
+
 export type AnalysisOptions = {
   /** Times (seconds) at which `audio.scene` was observed. */
   readonly sceneTimesSec?: ReadonlyArray<number>
+  /**
+   * Mono 48 kHz PCM of the track expected before the first scene time, then of
+   * the one expected after each scene time. When present, a scene change is
+   * judged by these tracks instead of by chroma novelty.
+   */
+  readonly expectedTracks?: ReadonlyArray<Float32Array>
   /** The first chroma autocorrelation peak must be at least this far from zero lag. */
   readonly minPeriodSec?: number
   /** The longest tolerated run below the silence threshold. */
@@ -76,6 +94,15 @@ export type SceneChange = {
    * hold enough chroma around the scene time to see one. `pass` stays false.
    */
   readonly unverifiable: string | null
+  /** Present when expected tracks were given; `pass` is then decided by these scores. */
+  readonly trackMatch?: TrackMatch
+}
+
+/** Correlation of the recording with the expected track on each side of a scene time. */
+export type TrackMatch = {
+  readonly before: number | null
+  readonly after: number | null
+  readonly min: number
 }
 
 export type AnalysisReport = {
@@ -303,10 +330,120 @@ const noveltyPeakTimes = (novelty: ReadonlyArray<number | null>, frameTimeSec: (
   return peaks
 }
 
+const decimate = (samples: Float32Array): Float64Array => {
+  const result = new Float64Array(Math.floor(samples.length / MATCH_DECIMATION))
+  for (let index = 0; index < result.length; index += 1) {
+    let sum = 0
+    for (let offset = 0; offset < MATCH_DECIMATION; offset += 1) {
+      sum += samples[index * MATCH_DECIMATION + offset] ?? 0
+    }
+    result[index] = sum / MATCH_DECIMATION
+  }
+  return result
+}
+
+/**
+ * Highest absolute normalized cross-correlation of `window` against every offset
+ * of the looped `track`; 0 when either side is flat.
+ */
+const trackCorrelation = (window: Float64Array, track: Float64Array): number => {
+  const length = window.length
+  const span = track.length + length - 1
+  let size = 1
+  while (size < span) {
+    size *= 2
+  }
+  const cos = new Float64Array(size / 2)
+  const sin = new Float64Array(size / 2)
+  for (let index = 0; index < size / 2; index += 1) {
+    cos[index] = Math.cos((2 * Math.PI * index) / size)
+    sin[index] = -Math.sin((2 * Math.PI * index) / size)
+  }
+  let windowSum = 0
+  for (const value of window) {
+    windowSum += value
+  }
+  const centered = window.map((value) => value - windowSum / length)
+  const windowNorm = Math.sqrt(dot(centered, centered))
+
+  const loopRe = new Float64Array(size)
+  const loopIm = new Float64Array(size)
+  for (let index = 0; index < span; index += 1) {
+    loopRe[index] = track[index % track.length] ?? 0
+  }
+  const windowRe = new Float64Array(size)
+  const windowIm = new Float64Array(size)
+  windowRe.set(centered)
+  fft(loopRe, loopIm, cos, sin)
+  fft(windowRe, windowIm, cos, sin)
+  // Inverse transform of loop x conj(window), taken as the conjugate of a forward one.
+  const productRe = new Float64Array(size)
+  const productIm = new Float64Array(size)
+  for (let index = 0; index < size; index += 1) {
+    const a = loopRe[index] ?? 0
+    const b = loopIm[index] ?? 0
+    const c = windowRe[index] ?? 0
+    const d = windowIm[index] ?? 0
+    productRe[index] = a * c + b * d
+    productIm[index] = a * d - b * c
+  }
+  fft(productRe, productIm, cos, sin)
+
+  let sum = 0
+  let squares = 0
+  for (let index = 0; index < length; index += 1) {
+    const value = track[index % track.length] ?? 0
+    sum += value
+    squares += value * value
+  }
+  let best = 0
+  for (let offset = 0; offset < track.length; offset += 1) {
+    const energy = squares - (sum * sum) / length
+    if (energy > 1e-9 && windowNorm > 0) {
+      best = Math.max(best, Math.abs(productRe[offset] ?? 0) / size / (Math.sqrt(energy) * windowNorm))
+    }
+    const leaving = track[offset] ?? 0
+    const entering = track[(offset + length) % track.length] ?? 0
+    sum += entering - leaving
+    squares += entering * entering - leaving * leaving
+  }
+  return best
+}
+
+/** Collects one span of the mono stream as it goes by. */
+type Capture = { readonly from: number; readonly samples: Float32Array; filled: number }
+
+const makeCapture = (startSec: number): Capture => ({
+  from: Math.round(startSec * SAMPLE_RATE),
+  samples: new Float32Array(MATCH_WINDOW_SEC * SAMPLE_RATE),
+  filled: 0,
+})
+
+const feedCapture = (capture: Capture, mono: Float32Array, monoStart: number): void => {
+  const next = capture.from + capture.filled
+  const start = next - monoStart
+  if (capture.from < 0 || start < 0 || start >= mono.length) {
+    return
+  }
+  const part = mono.subarray(start, start + capture.samples.length - capture.filled)
+  capture.samples.set(part, capture.filled)
+  capture.filled += part.length
+}
+
 export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
   const minPeriodSec = options.minPeriodSec ?? 16
   const maxSilenceSec = options.maxSilenceSec ?? 5
   const sceneTimesSec = options.sceneTimesSec ?? []
+  const expectedTracks = options.expectedTracks?.map(decimate)
+  if (expectedTracks !== undefined && expectedTracks.length !== sceneTimesSec.length + 1) {
+    throw new Error(`expected ${String(sceneTimesSec.length + 1)} tracks, got ${String(expectedTracks.length)}`)
+  }
+  const captures = expectedTracks === undefined
+    ? []
+    : sceneTimesSec.map((time) => ({
+        before: makeCapture(time - MATCH_WINDOW_SEC),
+        after: makeCapture(time + MATCH_AFTER_START_SEC),
+      }))
 
   // Loudness, silence and clipping state.
   const shelf: Array<BiquadState> = [{ z1: 0, z2: 0 }, { z1: 0, z2: 0 }]
@@ -409,6 +546,10 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
         plainSum = 0
       }
     }
+    for (const { before, after } of captures) {
+      feedCapture(before, mono, frameCount)
+      feedCapture(after, mono, frameCount)
+    }
     frameCount += frames
     consumeMono(mono)
   }
@@ -492,13 +633,32 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
       }
       return null
     }
-    const sceneChanges = sceneTimesSec.map((sceneTimeSec): SceneChange => {
+    const score = (capture: Capture, track: Float64Array | undefined): number | null =>
+      track === undefined || capture.filled < capture.samples.length
+        ? null
+        : round(trackCorrelation(decimate(capture.samples), track), 3)
+    const sceneChanges = sceneTimesSec.map((sceneTimeSec, index): SceneChange => {
       const swapAtSec = peaks.find((time) => time >= sceneTimeSec && time <= sceneTimeSec + SCENE_SWAP_WINDOW_SEC) ?? null
+      const capture = captures[index]
+      if (capture === undefined) {
+        return {
+          sceneTimeSec,
+          swapAtSec: roundOrNull(swapAtSec, 2),
+          pass: swapAtSec !== null,
+          unverifiable: swapAtSec === null ? unverifiableReason(sceneTimeSec) : null,
+        }
+      }
+      const before = score(capture.before, expectedTracks?.[index])
+      const after = score(capture.after, expectedTracks?.[index + 1])
       return {
         sceneTimeSec,
         swapAtSec: roundOrNull(swapAtSec, 2),
-        pass: swapAtSec !== null,
-        unverifiable: swapAtSec === null ? unverifiableReason(sceneTimeSec) : null,
+        pass: before !== null && after !== null && before >= TRACK_MATCH_MIN && after >= TRACK_MATCH_MIN,
+        unverifiable:
+          before === null || after === null
+            ? `the recording does not cover ${String(MATCH_WINDOW_SEC)} s before and ${String(MATCH_AFTER_START_SEC + MATCH_WINDOW_SEC)} s after the scene time`
+            : null,
+        trackMatch: { before, after, min: TRACK_MATCH_MIN },
       }
     })
 
