@@ -375,9 +375,9 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       }
       return new Float32Array(new Uint8Array(result.stdout).buffer)
     }
-    let day = new Float32Array(0)
-    let night = new Float32Array(0)
-    let rain = new Float32Array(0)
+    let day: Float32Array = new Float32Array(0)
+    let night: Float32Array = new Float32Array(0)
+    let rain: Float32Array = new Float32Array(0)
     let swapped = ''
     let kept = ''
 
