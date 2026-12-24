@@ -69,6 +69,8 @@ const MATCH_SEAM_MAX_SEC = 0.01
  * `TRACK_MATCH_MIN` after Opus coding.
  */
 const MATCH_SIDE_MIN_SEC = 0.25
+/** Smallest transform the track is matched in, block by block. */
+const MATCH_FFT_SIZE = 2 ** 16
 /**
  * The game crossfades tracks over 2 s. A swap starting 4.5 s after the scene
  * time still reaches `TRACK_MATCH_MIN` in the match window and one starting
@@ -197,11 +199,24 @@ const round = (value: number, digits: number): number => {
 const roundOrNull = (value: number | null, digits: number): number | null =>
   value === null ? null : round(value, digits)
 
-/** In-place radix-2 FFT over parallel real and imaginary arrays. */
-const fft = (re: Float64Array, im: Float64Array, cos: Float64Array, sin: Float64Array): void => {
-  const size = re.length
-  // Bit-reversal permutation: `reversed` follows `index` with its bits mirrored,
-  // advanced by a reversed increment (no bitwise operators).
+type FftPlan = {
+  /** Index pairs that the bit-reversal permutation exchanges. */
+  readonly swaps: Int32Array
+  /** Twiddles of the stage with `half` butterflies, from index `half - 1`. */
+  readonly cos: Float64Array
+  readonly sin: Float64Array
+}
+
+const fftPlans = new Map<number, FftPlan>()
+
+const fftPlan = (size: number): FftPlan => {
+  const known = fftPlans.get(size)
+  if (known !== undefined) {
+    return known
+  }
+  const swaps: Array<number> = []
+  // `reversed` follows `index` with its bits mirrored, advanced by a reversed
+  // increment (no bitwise operators).
   for (let index = 1, reversed = 0; index < size; index += 1) {
     let bit = size / 2
     while (reversed >= bit) {
@@ -210,21 +225,42 @@ const fft = (re: Float64Array, im: Float64Array, cos: Float64Array, sin: Float64
     }
     reversed += bit
     if (index < reversed) {
-      const realTemp = re[index] ?? 0
-      re[index] = re[reversed] ?? 0
-      re[reversed] = realTemp
-      const imagTemp = im[index] ?? 0
-      im[index] = im[reversed] ?? 0
-      im[reversed] = imagTemp
+      swaps.push(index, reversed)
     }
   }
-  for (let length = 2; length <= size; length *= 2) {
-    const half = length / 2
-    const stride = size / length
-    for (let start = 0; start < size; start += length) {
+  const cos = new Float64Array(size - 1)
+  const sin = new Float64Array(size - 1)
+  for (let half = 1; half < size; half *= 2) {
+    const stride = size / (2 * half)
+    for (let offset = 0; offset < half; offset += 1) {
+      cos[half - 1 + offset] = Math.cos((2 * Math.PI * offset * stride) / size)
+      sin[half - 1 + offset] = -Math.sin((2 * Math.PI * offset * stride) / size)
+    }
+  }
+  const plan = { swaps: Int32Array.from(swaps), cos, sin }
+  fftPlans.set(size, plan)
+  return plan
+}
+
+/** In-place radix-2 FFT over parallel real and imaginary arrays. */
+const fft = (re: Float64Array, im: Float64Array): void => {
+  const size = re.length
+  const { swaps, cos, sin } = fftPlan(size)
+  for (let pair = 0; pair < swaps.length; pair += 2) {
+    const first = swaps[pair] ?? 0
+    const second = swaps[pair + 1] ?? 0
+    const realTemp = re[first] ?? 0
+    re[first] = re[second] ?? 0
+    re[second] = realTemp
+    const imagTemp = im[first] ?? 0
+    im[first] = im[second] ?? 0
+    im[second] = imagTemp
+  }
+  for (let half = 1; half < size; half *= 2) {
+    for (let start = 0; start < size; start += 2 * half) {
       for (let offset = 0; offset < half; offset += 1) {
-        const twiddleCos = cos[offset * stride] ?? 0
-        const twiddleSin = sin[offset * stride] ?? 0
+        const twiddleCos = cos[half - 1 + offset] ?? 0
+        const twiddleSin = sin[half - 1 + offset] ?? 0
         const upper = start + offset
         const lower = upper + half
         const lowerRe = re[lower] ?? 0
@@ -373,23 +409,8 @@ const decimate = (samples: Float32Array): Float64Array => {
  */
 const trackCorrelation = (window: Float64Array, track: Float64Array, seam: number | null): number => {
   const maxSkip = seam === null ? 0 : Math.round((MATCH_SEAM_MAX_SEC * SAMPLE_RATE) / MATCH_DECIMATION)
-  const span = track.length + window.length - 1
-  let size = 1
-  while (size < span) {
-    size *= 2
-  }
-  const cos = new Float64Array(size / 2)
-  const sin = new Float64Array(size / 2)
-  for (let index = 0; index < size / 2; index += 1) {
-    cos[index] = Math.cos((2 * Math.PI * index) / size)
-    sin[index] = -Math.sin((2 * Math.PI * index) / size)
-  }
-  const loopRe = new Float64Array(size)
-  const loopIm = new Float64Array(size)
-  for (let index = 0; index < span; index += 1) {
-    loopRe[index] = track[index % track.length] ?? 0
-  }
-  fft(loopRe, loopIm, cos, sin)
+  const head = window.subarray(0, seam ?? window.length)
+  const tail = seam === null ? window.subarray(0, 0) : window.subarray(seam)
 
   const sums = new Float64Array(track.length + window.length + maxSkip)
   const squares = new Float64Array(sums.length)
@@ -399,52 +420,84 @@ const trackCorrelation = (window: Float64Array, track: Float64Array, seam: numbe
     squares[index] = (squares[index - 1] ?? 0) + value * value
   }
 
-  /** The correlation of `part` with the looped track starting at `from`. */
-  const correlator = (part: Float64Array): ((from: number) => number) => {
-    const length = part.length
+  const center = (part: Float64Array): Float64Array => {
     let partSum = 0
     for (const value of part) {
       partSum += value
     }
-    const centered = part.map((value) => value - partSum / length)
-    const norm = Math.sqrt(dot(centered, centered))
-    const partRe = new Float64Array(size)
-    const partIm = new Float64Array(size)
-    partRe.set(centered)
-    fft(partRe, partIm, cos, sin)
-    // Inverse transform of loop x conj(part), taken as the conjugate of a forward one.
-    const productRe = new Float64Array(size)
-    const productIm = new Float64Array(size)
+    return part.map((value) => value - partSum / part.length)
+  }
+  const centeredHead = center(head)
+  const centeredTail = center(tail)
+
+  // Both sides share one transform, the head as its real part and the tail as
+  // its imaginary part: the track is real, so the two correlations come back
+  // apart, in the same two parts. The track is taken in blocks (overlap-save),
+  // which is far faster than one transform as long as the whole track.
+  let size = MATCH_FFT_SIZE
+  while (size < 2 * window.length) {
+    size *= 2
+  }
+  const partRe = new Float64Array(size)
+  const partIm = new Float64Array(size)
+  partRe.set(centeredHead)
+  partIm.set(centeredTail)
+  fft(partRe, partIm)
+
+  const headProducts = new Float64Array(track.length)
+  const tailProducts = new Float64Array(track.length)
+  const step = size - window.length
+  const blockRe = new Float64Array(size)
+  const blockIm = new Float64Array(size)
+  const productRe = new Float64Array(size)
+  const productIm = new Float64Array(size)
+  for (let start = 0; start < track.length; start += step) {
     for (let index = 0; index < size; index += 1) {
-      const a = loopRe[index] ?? 0
-      const b = loopIm[index] ?? 0
+      blockRe[index] = track[(start + index) % track.length] ?? 0
+    }
+    blockIm.fill(0)
+    fft(blockRe, blockIm)
+    // Inverse transform of block x conj(parts), taken as the conjugate of a forward one.
+    for (let index = 0; index < size; index += 1) {
+      const a = blockRe[index] ?? 0
+      const b = blockIm[index] ?? 0
       const c = partRe[index] ?? 0
       const d = partIm[index] ?? 0
       productRe[index] = a * c + b * d
       productIm[index] = a * d - b * c
     }
-    fft(productRe, productIm, cos, sin)
+    fft(productRe, productIm)
+    const count = Math.min(step, track.length - start)
+    for (let index = 0; index < count; index += 1) {
+      headProducts[start + index] = (productRe[index] ?? 0) / size
+      tailProducts[start + index] = (productIm[index] ?? 0) / size
+    }
+  }
 
+  /** The correlation of one side with the looped track starting at `from`. */
+  const correlator = (centered: Float64Array, products: Float64Array): ((from: number) => number) => {
+    const length = centered.length
+    const norm = Math.sqrt(dot(centered, centered))
     return (from) => {
       const offset = from % track.length
       const sum = (sums[offset + length] ?? 0) - (sums[offset] ?? 0)
       const energy = (squares[offset + length] ?? 0) - (squares[offset] ?? 0) - (sum * sum) / length
-      return energy > 1e-9 && norm > 0 ? Math.abs(productRe[offset] ?? 0) / size / (Math.sqrt(energy) * norm) : 0
+      return energy > 1e-9 && norm > 0 ? Math.abs(products[offset] ?? 0) / (Math.sqrt(energy) * norm) : 0
     }
   }
 
-  const head = correlator(window.subarray(0, seam ?? window.length))
-  const tail = seam === null ? null : correlator(window.subarray(seam))
+  const headAt = correlator(centeredHead, headProducts)
+  const tailAt = seam === null ? null : correlator(centeredTail, tailProducts)
   let best = 0
   for (let offset = 0; offset < track.length; offset += 1) {
-    const first = head(offset)
-    if (tail === null) {
+    const first = headAt(offset)
+    if (tailAt === null) {
       best = Math.max(best, first)
       continue
     }
     // The lower side counts, so no skip helps once `best` has reached the first.
     for (let skip = 0; skip <= maxSkip && first > best; skip += 1) {
-      best = Math.max(best, Math.min(first, tail(offset + (seam ?? 0) + skip)))
+      best = Math.max(best, Math.min(first, tailAt(offset + (seam ?? 0) + skip)))
     }
   }
   return best
@@ -550,14 +603,8 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
   const chroma: Array<Float64Array> = []
   let monoCarry = new Float32Array(0)
   const window = new Float64Array(FRAME_SIZE)
-  const twiddleCos = new Float64Array(FRAME_SIZE / 2)
-  const twiddleSin = new Float64Array(FRAME_SIZE / 2)
   for (let index = 0; index < FRAME_SIZE; index += 1) {
     window[index] = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / FRAME_SIZE)
-  }
-  for (let index = 0; index < FRAME_SIZE / 2; index += 1) {
-    twiddleCos[index] = Math.cos((2 * Math.PI * index) / FRAME_SIZE)
-    twiddleSin[index] = -Math.sin((2 * Math.PI * index) / FRAME_SIZE)
   }
   const binPitchClass = new Int8Array(FRAME_SIZE / 2).fill(-1)
   for (let bin = 1; bin < FRAME_SIZE / 2; bin += 1) {
@@ -574,7 +621,7 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
       frameRe[index] = (samples[offset + index] ?? 0) * (window[index] ?? 0)
       frameIm[index] = 0
     }
-    fft(frameRe, frameIm, twiddleCos, twiddleSin)
+    fft(frameRe, frameIm)
     const vector = new Float64Array(PITCH_CLASSES)
     for (let bin = 1; bin < FRAME_SIZE / 2; bin += 1) {
       const pitchClass = binPitchClass[bin] ?? -1

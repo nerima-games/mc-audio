@@ -56,8 +56,7 @@ const decode = (path: string, channels: number, onFrames: (samples: Float32Array
     })
   })
 
-/** A music track shipped with this package, as mono PCM. */
-const bundledTrack = async (name: string): Promise<Float32Array> => {
+const decodeTrack = async (name: string): Promise<Float32Array> => {
   const path = createRequire(import.meta.url).resolve(`@nerima-games/mc-audio/audio/music/${name}.ogg`)
   const chunks: Array<Float32Array> = []
   await decode(path, 1, (samples) => chunks.push(samples))
@@ -67,6 +66,19 @@ const bundledTrack = async (name: string): Promise<Float32Array> => {
     track.set(chunk, offset)
     offset += chunk.length
   }
+  return track
+}
+
+const bundledTracks = new Map<string, Promise<Float32Array>>()
+
+/** A music track shipped with this package, as mono PCM, decoded once. */
+const bundledTrack = (name: string): Promise<Float32Array> => {
+  const known = bundledTracks.get(name)
+  if (known !== undefined) {
+    return known
+  }
+  const track = decodeTrack(name)
+  bundledTracks.set(name, track)
   return track
 }
 
