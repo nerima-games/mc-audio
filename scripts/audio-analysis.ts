@@ -64,6 +64,12 @@ const MATCH_MIN_SEC = 2
  */
 const MATCH_SEAM_MAX_SEC = 0.01
 /**
+ * A side of the joint shorter than this is dropped: a few samples do not
+ * correlate at all, and up to 0.1 s of the right track can score under
+ * `TRACK_MATCH_MIN` after Opus coding.
+ */
+const MATCH_SIDE_MIN_SEC = 0.25
+/**
  * The game crossfades tracks over 2 s. A swap starting 4.5 s after the scene
  * time still reaches `TRACK_MATCH_MIN` in the match window and one starting
  * 4.75 s after it may not, which is the effective limit under
@@ -447,6 +453,8 @@ const trackCorrelation = (window: Float64Array, track: Float64Array, seam: numbe
 /**
  * `samples` with every gap cut out; empty when too little is left to judge.
  * `seam` is where the two sides meet when exactly one joint has audio on both.
+ * When one of those sides is shorter than `MATCH_SIDE_MIN_SEC`, only the other
+ * is returned.
  */
 const withoutGaps = (samples: Float32Array): { readonly samples: Float32Array; readonly seam: number | null } => {
   const silentLevel = 10 ** (SILENCE_THRESHOLD_DBFS / 20)
@@ -475,8 +483,19 @@ const withoutGaps = (samples: Float32Array): { readonly samples: Float32Array; r
     }
   }
   keep(quiet >= gapSamples ? samples.length - quiet : samples.length)
-  return length >= MATCH_MIN_SEC * SAMPLE_RATE
-    ? { samples: joined.subarray(0, length), seam: joints.length === 1 ? (joints[0] ?? null) : null }
+  let from = 0
+  let to = length
+  let seam = joints.length === 1 ? (joints[0] ?? null) : null
+  if (seam !== null && Math.min(seam, length - seam) < MATCH_SIDE_MIN_SEC * SAMPLE_RATE) {
+    if (seam < length - seam) {
+      from = seam
+    } else {
+      to = seam
+    }
+    seam = null
+  }
+  return to - from >= MATCH_MIN_SEC * SAMPLE_RATE
+    ? { samples: joined.subarray(from, to), seam }
     : { samples: new Float32Array(0), seam: null }
 }
 

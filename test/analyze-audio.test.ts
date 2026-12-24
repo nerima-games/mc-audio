@@ -437,6 +437,22 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       expect((await judge(webm, 15, ['night', 'day']))?.pass).toBe(false)
     })
 
+    // The window before 15 s starts at 12 s: these leave 10 ms of it before the gap, or 30 ms after.
+    it.each([['night', 12.01], ['creative', 14.87]])(
+      'passes the expected swap when %s restarts at %f s, leaving a sliver at one edge', async (name, restartSec) => {
+        const first = bundled(`music/${name}`)
+        const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
+        const webm = await encodeWebm(`sliver-${name}`, render(30, (timeSec) => {
+          const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
+          const playing = timeSec < restartSec
+            ? at(first, first.length - (frameAt(restartSec) - frameAt(timeSec)))
+            : timeSec < restartSec + 0.1 ? 0 : at(first, frameAt(timeSec - restartSec - 0.1))
+          return 0.8 * ((1 - mix) * playing + mix * at(day, frameAt(timeSec)))
+        }))
+
+        expect((await judge(webm, 15, [name, 'day']))?.pass).toBe(true)
+      })
+
     it.each([
       ['resumes 50 ms into the track', 'day', 0.05],
       ['resumes as another track', 'night', 0],
