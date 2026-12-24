@@ -430,13 +430,15 @@ const trackCorrelation = (window: Float64Array, track: Float64Array, seam: numbe
   const head = correlator(window.subarray(0, seam ?? window.length))
   const tail = seam === null ? null : correlator(window.subarray(seam))
   let best = 0
-  for (let skip = 0; skip <= maxSkip; skip += 1) {
-    for (let offset = 0; offset < track.length; offset += 1) {
-      const first = head(offset)
-      // The lower side cannot beat `best` once the first one does not.
-      if (first > best) {
-        best = tail === null ? first : Math.max(best, Math.min(first, tail(offset + (seam ?? 0) + skip)))
-      }
+  for (let offset = 0; offset < track.length; offset += 1) {
+    const first = head(offset)
+    if (tail === null) {
+      best = Math.max(best, first)
+      continue
+    }
+    // The lower side counts, so no skip helps once `best` has reached the first.
+    for (let skip = 0; skip <= maxSkip && first > best; skip += 1) {
+      best = Math.max(best, Math.min(first, tail(offset + (seam ?? 0) + skip)))
     }
   }
   return best
