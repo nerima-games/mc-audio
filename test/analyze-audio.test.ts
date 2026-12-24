@@ -437,6 +437,26 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       expect((await judge(webm, 15, ['night', 'day']))?.pass).toBe(false)
     })
 
+    it.each([
+      ['resumes 50 ms into the track', 'day', 0.05],
+      ['resumes as another track', 'night', 0],
+    ])('does not match the window when the restart %s', async (_, resumed, skipSec) => {
+      const restartSec = 13.45
+      const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
+      const next = resumed === 'day' ? day : night
+      const webm = await encodeWebm(`broken-restart-${resumed}`, render(30, (timeSec) => {
+        const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
+        const first = timeSec < restartSec
+          ? at(day, day.length - (frameAt(restartSec) - frameAt(timeSec)))
+          : timeSec < restartSec + 0.1 ? 0 : at(next, frameAt(timeSec - restartSec - 0.1 + skipSec))
+        return (1 - mix) * first + mix * at(night, frameAt(timeSec))
+      }))
+      const change = await judge(webm, 15, ['day', 'night'])
+
+      expect(change?.trackMatch?.before).toBeLessThan(0.8)
+      expect(change?.pass).toBe(false)
+    })
+
     it('does not judge a window that gaps leave less than 2 s of', async () => {
       const webm = await encodeWebm('choppy', render(30, (timeSec) =>
         timeSec % 0.2 < 0.1 ? 0 : at(day, Math.round(timeSec * SAMPLE_RATE))))
