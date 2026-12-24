@@ -419,6 +419,32 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       expect(change?.trackMatch?.after).toBeGreaterThan(0.9)
     })
 
+    it.each([0, 0.05, 0.1, 0.15])('passes the expected swap when the first track restarts after a %f s gap', async (gapSec) => {
+      const restartSec = 14.25
+      const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
+      const webm = await encodeWebm(`restart-${String(gapSec * 1000)}`, render(30, (timeSec) => {
+        const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
+        const first = timeSec < restartSec
+          ? at(day, day.length - (frameAt(restartSec) - frameAt(timeSec)))
+          : timeSec < restartSec + gapSec ? 0 : at(day, frameAt(timeSec - restartSec - gapSec))
+        return (1 - mix) * first + mix * at(night, frameAt(timeSec))
+      }))
+      const change = await judge(webm, 15, ['day', 'night'])
+
+      expect(change?.pass).toBe(true)
+      expect(change?.trackMatch?.before).toBeGreaterThan(0.9)
+      expect((await judge(webm, 15, ['night', 'day']))?.pass).toBe(false)
+    })
+
+    it('does not judge a window that gaps leave no long stretch in', async () => {
+      const webm = await encodeWebm('choppy', render(30, (timeSec) =>
+        timeSec % 1 < 0.1 ? 0 : at(day, Math.round(timeSec * SAMPLE_RATE))))
+      const change = await judge(webm, 15, ['day', 'night'])
+
+      expect(change?.trackMatch?.before).toBe(0)
+      expect(change?.pass).toBe(false)
+    })
+
     it('fails the reverse tracks', async () => {
       expect((await judge(swapped, 15, ['night', 'day']))?.pass).toBe(false)
     })
