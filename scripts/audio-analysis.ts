@@ -45,9 +45,51 @@ const NOVELTY_PEAK_MIN = 0.25
 /** The product rule: the track swap starts within this long after the scene is observed. */
 export const SCENE_SWAP_WINDOW_SEC = 5
 
+/** Track matching averages this many samples into one (48 kHz to 8 kHz). */
+const MATCH_DECIMATION = 6
+const MATCH_WINDOW_SEC = 3
+/**
+ * The game restarts a finished track after a short gap, which a looped copy of
+ * the track does not have. Digital silence this long is cut out of a match
+ * window and the rest is joined, which restores the looped order. What is left
+ * is judged if it is at least `MATCH_MIN_SEC`; shorter windows also match the
+ * wrong track.
+ */
+const MATCH_GAP_SEC = 0.02
+const MATCH_MIN_SEC = 2
+/**
+ * Music below the silence threshold next to the gap is cut with it, 2.3 to
+ * 4.2 ms in Opus recordings of the day track. Where a window has one joint, the
+ * reference may skip up to this much there.
+ */
+const MATCH_SEAM_MAX_SEC = 0.01
+/**
+ * A side of the joint shorter than this is dropped: a few samples do not
+ * correlate at all, and up to 0.1 s of the right track can score under
+ * `TRACK_MATCH_MIN` after Opus coding.
+ */
+const MATCH_SIDE_MIN_SEC = 0.25
+/** Smallest transform the track is matched in, block by block. */
+const MATCH_FFT_SIZE = 2 ** 16
+/**
+ * The game crossfades tracks over 2 s. A swap starting 4.5 s after the scene
+ * time still reaches `TRACK_MATCH_MIN` in the match window and one starting
+ * 4.75 s after it may not, which is the effective limit under
+ * `SCENE_SWAP_WINDOW_SEC`.
+ */
+const MATCH_AFTER_START_SEC = SCENE_SWAP_WINDOW_SEC
+/** Normalized cross-correlation a window must reach to count as playing a track. */
+const TRACK_MATCH_MIN = 0.8
+
 export type AnalysisOptions = {
   /** Times (seconds) at which `audio.scene` was observed. */
   readonly sceneTimesSec?: ReadonlyArray<number>
+  /**
+   * Mono 48 kHz PCM of the track expected before the first scene time, then of
+   * the one expected after each scene time. When present, a scene change is
+   * judged by these tracks instead of by chroma novelty.
+   */
+  readonly expectedTracks?: ReadonlyArray<Float32Array>
   /** The first chroma autocorrelation peak must be at least this far from zero lag. */
   readonly minPeriodSec?: number
   /** The longest tolerated run below the silence threshold. */
@@ -76,6 +118,15 @@ export type SceneChange = {
    * hold enough chroma around the scene time to see one. `pass` stays false.
    */
   readonly unverifiable: string | null
+  /** Present when expected tracks were given; `pass` is then decided by these scores. */
+  readonly trackMatch?: TrackMatch
+}
+
+/** Correlation of the recording with the expected track on each side of a scene time. */
+export type TrackMatch = {
+  readonly before: number | null
+  readonly after: number | null
+  readonly min: number
 }
 
 export type AnalysisReport = {
@@ -148,11 +199,24 @@ const round = (value: number, digits: number): number => {
 const roundOrNull = (value: number | null, digits: number): number | null =>
   value === null ? null : round(value, digits)
 
-/** In-place radix-2 FFT over parallel real and imaginary arrays. */
-const fft = (re: Float64Array, im: Float64Array, cos: Float64Array, sin: Float64Array): void => {
-  const size = re.length
-  // Bit-reversal permutation: `reversed` follows `index` with its bits mirrored,
-  // advanced by a reversed increment (no bitwise operators).
+type FftPlan = {
+  /** Index pairs that the bit-reversal permutation exchanges. */
+  readonly swaps: Int32Array
+  /** Twiddles of the stage with `half` butterflies, from index `half - 1`. */
+  readonly cos: Float64Array
+  readonly sin: Float64Array
+}
+
+const fftPlans = new Map<number, FftPlan>()
+
+const fftPlan = (size: number): FftPlan => {
+  const known = fftPlans.get(size)
+  if (known !== undefined) {
+    return known
+  }
+  const swaps: Array<number> = []
+  // `reversed` follows `index` with its bits mirrored, advanced by a reversed
+  // increment (no bitwise operators).
   for (let index = 1, reversed = 0; index < size; index += 1) {
     let bit = size / 2
     while (reversed >= bit) {
@@ -161,21 +225,42 @@ const fft = (re: Float64Array, im: Float64Array, cos: Float64Array, sin: Float64
     }
     reversed += bit
     if (index < reversed) {
-      const realTemp = re[index] ?? 0
-      re[index] = re[reversed] ?? 0
-      re[reversed] = realTemp
-      const imagTemp = im[index] ?? 0
-      im[index] = im[reversed] ?? 0
-      im[reversed] = imagTemp
+      swaps.push(index, reversed)
     }
   }
-  for (let length = 2; length <= size; length *= 2) {
-    const half = length / 2
-    const stride = size / length
-    for (let start = 0; start < size; start += length) {
+  const cos = new Float64Array(size - 1)
+  const sin = new Float64Array(size - 1)
+  for (let half = 1; half < size; half *= 2) {
+    const stride = size / (2 * half)
+    for (let offset = 0; offset < half; offset += 1) {
+      cos[half - 1 + offset] = Math.cos((2 * Math.PI * offset * stride) / size)
+      sin[half - 1 + offset] = -Math.sin((2 * Math.PI * offset * stride) / size)
+    }
+  }
+  const plan = { swaps: Int32Array.from(swaps), cos, sin }
+  fftPlans.set(size, plan)
+  return plan
+}
+
+/** In-place radix-2 FFT over parallel real and imaginary arrays. */
+const fft = (re: Float64Array, im: Float64Array): void => {
+  const size = re.length
+  const { swaps, cos, sin } = fftPlan(size)
+  for (let pair = 0; pair < swaps.length; pair += 2) {
+    const first = swaps[pair] ?? 0
+    const second = swaps[pair + 1] ?? 0
+    const realTemp = re[first] ?? 0
+    re[first] = re[second] ?? 0
+    re[second] = realTemp
+    const imagTemp = im[first] ?? 0
+    im[first] = im[second] ?? 0
+    im[second] = imagTemp
+  }
+  for (let half = 1; half < size; half *= 2) {
+    for (let start = 0; start < size; start += 2 * half) {
       for (let offset = 0; offset < half; offset += 1) {
-        const twiddleCos = cos[offset * stride] ?? 0
-        const twiddleSin = sin[offset * stride] ?? 0
+        const twiddleCos = cos[half - 1 + offset] ?? 0
+        const twiddleSin = sin[half - 1 + offset] ?? 0
         const upper = start + offset
         const lower = upper + half
         const lowerRe = re[lower] ?? 0
@@ -303,10 +388,204 @@ const noveltyPeakTimes = (novelty: ReadonlyArray<number | null>, frameTimeSec: (
   return peaks
 }
 
+const decimate = (samples: Float32Array): Float64Array => {
+  const result = new Float64Array(Math.floor(samples.length / MATCH_DECIMATION))
+  for (let index = 0; index < result.length; index += 1) {
+    let sum = 0
+    for (let offset = 0; offset < MATCH_DECIMATION; offset += 1) {
+      sum += samples[index * MATCH_DECIMATION + offset] ?? 0
+    }
+    result[index] = sum / MATCH_DECIMATION
+  }
+  return result
+}
+
+/**
+ * Highest absolute normalized cross-correlation of `window` against every offset
+ * of the looped `track`; 0 when either side is flat. With a `seam`, the two
+ * sides are normalized on their own and the lower one counts, so that a quiet
+ * side has to match as well as a loud one, and the track may skip up to
+ * `MATCH_SEAM_MAX_SEC` between them.
+ */
+const trackCorrelation = (window: Float64Array, track: Float64Array, seam: number | null): number => {
+  const maxSkip = seam === null ? 0 : Math.round((MATCH_SEAM_MAX_SEC * SAMPLE_RATE) / MATCH_DECIMATION)
+  const head = window.subarray(0, seam ?? window.length)
+  const tail = seam === null ? window.subarray(0, 0) : window.subarray(seam)
+
+  const sums = new Float64Array(track.length + window.length + maxSkip)
+  const squares = new Float64Array(sums.length)
+  for (let index = 1; index < sums.length; index += 1) {
+    const value = track[(index - 1) % track.length] ?? 0
+    sums[index] = (sums[index - 1] ?? 0) + value
+    squares[index] = (squares[index - 1] ?? 0) + value * value
+  }
+
+  const center = (part: Float64Array): Float64Array => {
+    let partSum = 0
+    for (const value of part) {
+      partSum += value
+    }
+    return part.map((value) => value - partSum / part.length)
+  }
+  const centeredHead = center(head)
+  const centeredTail = center(tail)
+
+  // Both sides share one transform, the head as its real part and the tail as
+  // its imaginary part: the track is real, so the two correlations come back
+  // apart, in the same two parts. The track is taken in blocks (overlap-save),
+  // which is far faster than one transform as long as the whole track.
+  let size = MATCH_FFT_SIZE
+  while (size < 2 * window.length) {
+    size *= 2
+  }
+  const partRe = new Float64Array(size)
+  const partIm = new Float64Array(size)
+  partRe.set(centeredHead)
+  partIm.set(centeredTail)
+  fft(partRe, partIm)
+
+  const headProducts = new Float64Array(track.length)
+  const tailProducts = new Float64Array(track.length)
+  const step = size - window.length
+  const blockRe = new Float64Array(size)
+  const blockIm = new Float64Array(size)
+  const productRe = new Float64Array(size)
+  const productIm = new Float64Array(size)
+  for (let start = 0; start < track.length; start += step) {
+    for (let index = 0; index < size; index += 1) {
+      blockRe[index] = track[(start + index) % track.length] ?? 0
+    }
+    blockIm.fill(0)
+    fft(blockRe, blockIm)
+    // Inverse transform of block x conj(parts), taken as the conjugate of a forward one.
+    for (let index = 0; index < size; index += 1) {
+      const a = blockRe[index] ?? 0
+      const b = blockIm[index] ?? 0
+      const c = partRe[index] ?? 0
+      const d = partIm[index] ?? 0
+      productRe[index] = a * c + b * d
+      productIm[index] = a * d - b * c
+    }
+    fft(productRe, productIm)
+    const count = Math.min(step, track.length - start)
+    for (let index = 0; index < count; index += 1) {
+      headProducts[start + index] = (productRe[index] ?? 0) / size
+      tailProducts[start + index] = (productIm[index] ?? 0) / size
+    }
+  }
+
+  /** The correlation of one side with the looped track starting at `from`. */
+  const correlator = (centered: Float64Array, products: Float64Array): ((from: number) => number) => {
+    const length = centered.length
+    const norm = Math.sqrt(dot(centered, centered))
+    return (from) => {
+      const offset = from % track.length
+      const sum = (sums[offset + length] ?? 0) - (sums[offset] ?? 0)
+      const energy = (squares[offset + length] ?? 0) - (squares[offset] ?? 0) - (sum * sum) / length
+      return energy > 1e-9 && norm > 0 ? Math.abs(products[offset] ?? 0) / (Math.sqrt(energy) * norm) : 0
+    }
+  }
+
+  const headAt = correlator(centeredHead, headProducts)
+  const tailAt = seam === null ? null : correlator(centeredTail, tailProducts)
+  let best = 0
+  for (let offset = 0; offset < track.length; offset += 1) {
+    const first = headAt(offset)
+    if (tailAt === null) {
+      best = Math.max(best, first)
+      continue
+    }
+    // The lower side counts, so no skip helps once `best` has reached the first.
+    for (let skip = 0; skip <= maxSkip && first > best; skip += 1) {
+      best = Math.max(best, Math.min(first, tailAt(offset + (seam ?? 0) + skip)))
+    }
+  }
+  return best
+}
+
+/**
+ * `samples` with every gap cut out; empty when too little is left to judge.
+ * `seam` is where the two sides meet when exactly one joint has audio on both.
+ * When one of those sides is shorter than `MATCH_SIDE_MIN_SEC`, only the other
+ * is returned.
+ */
+const withoutGaps = (samples: Float32Array): { readonly samples: Float32Array; readonly seam: number | null } => {
+  const silentLevel = 10 ** (SILENCE_THRESHOLD_DBFS / 20)
+  const gapSamples = Math.round(MATCH_GAP_SEC * SAMPLE_RATE)
+  const joined = new Float32Array(samples.length)
+  const joints: Array<number> = []
+  let length = 0
+  let start = 0
+  let quiet = 0
+  const keep = (end: number): void => {
+    if (end > start && length > 0) {
+      joints.push(length)
+    }
+    joined.set(samples.subarray(start, end), length)
+    length += end - start
+  }
+  for (let index = 0; index < samples.length; index += 1) {
+    if (Math.abs(samples[index] ?? 0) < silentLevel) {
+      quiet += 1
+    } else {
+      if (quiet >= gapSamples) {
+        keep(index - quiet)
+        start = index
+      }
+      quiet = 0
+    }
+  }
+  keep(quiet >= gapSamples ? samples.length - quiet : samples.length)
+  let from = 0
+  let to = length
+  let seam = joints.length === 1 ? (joints[0] ?? null) : null
+  if (seam !== null && Math.min(seam, length - seam) < MATCH_SIDE_MIN_SEC * SAMPLE_RATE) {
+    if (seam < length - seam) {
+      from = seam
+    } else {
+      to = seam
+    }
+    seam = null
+  }
+  return to - from >= MATCH_MIN_SEC * SAMPLE_RATE
+    ? { samples: joined.subarray(from, to), seam }
+    : { samples: new Float32Array(0), seam: null }
+}
+
+/** Collects one span of the mono stream as it goes by. */
+type Capture = { readonly from: number; readonly samples: Float32Array; filled: number }
+
+const makeCapture = (startSec: number): Capture => ({
+  from: Math.round(startSec * SAMPLE_RATE),
+  samples: new Float32Array(MATCH_WINDOW_SEC * SAMPLE_RATE),
+  filled: 0,
+})
+
+const feedCapture = (capture: Capture, mono: Float32Array, monoStart: number): void => {
+  const next = capture.from + capture.filled
+  const start = next - monoStart
+  if (capture.from < 0 || start < 0 || start >= mono.length) {
+    return
+  }
+  const part = mono.subarray(start, start + capture.samples.length - capture.filled)
+  capture.samples.set(part, capture.filled)
+  capture.filled += part.length
+}
+
 export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
   const minPeriodSec = options.minPeriodSec ?? 16
   const maxSilenceSec = options.maxSilenceSec ?? 5
   const sceneTimesSec = options.sceneTimesSec ?? []
+  const expectedTracks = options.expectedTracks?.map(decimate)
+  if (expectedTracks !== undefined && expectedTracks.length !== sceneTimesSec.length + 1) {
+    throw new Error(`expected ${String(sceneTimesSec.length + 1)} tracks, got ${String(expectedTracks.length)}`)
+  }
+  const captures = expectedTracks === undefined
+    ? []
+    : sceneTimesSec.map((time) => ({
+        before: makeCapture(time - MATCH_WINDOW_SEC),
+        after: makeCapture(time + MATCH_AFTER_START_SEC),
+      }))
 
   // Loudness, silence and clipping state.
   const shelf: Array<BiquadState> = [{ z1: 0, z2: 0 }, { z1: 0, z2: 0 }]
@@ -324,14 +603,8 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
   const chroma: Array<Float64Array> = []
   let monoCarry = new Float32Array(0)
   const window = new Float64Array(FRAME_SIZE)
-  const twiddleCos = new Float64Array(FRAME_SIZE / 2)
-  const twiddleSin = new Float64Array(FRAME_SIZE / 2)
   for (let index = 0; index < FRAME_SIZE; index += 1) {
     window[index] = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / FRAME_SIZE)
-  }
-  for (let index = 0; index < FRAME_SIZE / 2; index += 1) {
-    twiddleCos[index] = Math.cos((2 * Math.PI * index) / FRAME_SIZE)
-    twiddleSin[index] = -Math.sin((2 * Math.PI * index) / FRAME_SIZE)
   }
   const binPitchClass = new Int8Array(FRAME_SIZE / 2).fill(-1)
   for (let bin = 1; bin < FRAME_SIZE / 2; bin += 1) {
@@ -348,7 +621,7 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
       frameRe[index] = (samples[offset + index] ?? 0) * (window[index] ?? 0)
       frameIm[index] = 0
     }
-    fft(frameRe, frameIm, twiddleCos, twiddleSin)
+    fft(frameRe, frameIm)
     const vector = new Float64Array(PITCH_CLASSES)
     for (let bin = 1; bin < FRAME_SIZE / 2; bin += 1) {
       const pitchClass = binPitchClass[bin] ?? -1
@@ -408,6 +681,10 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
         weightedSum = 0
         plainSum = 0
       }
+    }
+    for (const { before, after } of captures) {
+      feedCapture(before, mono, frameCount)
+      feedCapture(after, mono, frameCount)
     }
     frameCount += frames
     consumeMono(mono)
@@ -492,13 +769,35 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
       }
       return null
     }
-    const sceneChanges = sceneTimesSec.map((sceneTimeSec): SceneChange => {
+    const score = (capture: Capture, track: Float64Array | undefined): number | null => {
+      if (track === undefined || capture.filled < capture.samples.length) {
+        return null
+      }
+      const { samples, seam } = withoutGaps(capture.samples)
+      return round(trackCorrelation(decimate(samples), track, seam === null ? null : Math.round(seam / MATCH_DECIMATION)), 3)
+    }
+    const sceneChanges = sceneTimesSec.map((sceneTimeSec, index): SceneChange => {
       const swapAtSec = peaks.find((time) => time >= sceneTimeSec && time <= sceneTimeSec + SCENE_SWAP_WINDOW_SEC) ?? null
+      const capture = captures[index]
+      if (capture === undefined) {
+        return {
+          sceneTimeSec,
+          swapAtSec: roundOrNull(swapAtSec, 2),
+          pass: swapAtSec !== null,
+          unverifiable: swapAtSec === null ? unverifiableReason(sceneTimeSec) : null,
+        }
+      }
+      const before = score(capture.before, expectedTracks?.[index])
+      const after = score(capture.after, expectedTracks?.[index + 1])
       return {
         sceneTimeSec,
         swapAtSec: roundOrNull(swapAtSec, 2),
-        pass: swapAtSec !== null,
-        unverifiable: swapAtSec === null ? unverifiableReason(sceneTimeSec) : null,
+        pass: before !== null && after !== null && before >= TRACK_MATCH_MIN && after >= TRACK_MATCH_MIN,
+        unverifiable:
+          before === null || after === null
+            ? `the recording does not cover ${String(MATCH_WINDOW_SEC)} s before and ${String(MATCH_AFTER_START_SEC + MATCH_WINDOW_SEC)} s after the scene time`
+            : null,
+        trackMatch: { before, after, min: TRACK_MATCH_MIN },
       }
     })
 

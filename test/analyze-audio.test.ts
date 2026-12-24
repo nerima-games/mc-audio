@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { analyzeFile, parseArguments } from '../scripts/analyze-audio.js'
 import {
@@ -297,6 +298,10 @@ describe('arguments', () => {
       options: { sceneTimesSec: [1.5, 30], minPeriodSec: 16, maxSilenceSec: 3 },
     })
     expect(parseArguments(['rec.webm'])).toEqual({ path: 'rec.webm', options: { sceneTimesSec: [] } })
+    expect(parseArguments(['rec.webm', '--scenes', '30', '--scene-tracks', 'day,night'])).toEqual({
+      path: 'rec.webm',
+      options: { sceneTimesSec: [30], sceneTracks: ['day', 'night'] },
+    })
   })
 
   it.each([
@@ -306,6 +311,10 @@ describe('arguments', () => {
     [['a.webm', '--scenes'], '--scenes needs a non-negative number'],
     [['a.webm', '--min-period', '-1'], '--min-period needs a non-negative number'],
     [['a.webm', '--bogus'], 'unexpected argument --bogus'],
+    [['a.webm', '--scene-tracks', 'day'], '--scene-tracks needs --scenes'],
+    [['a.webm', '--scenes', '30', '--scene-tracks', 'day'], '--scene-tracks needs --scenes'],
+    [['a.webm', '--scenes', '30', '--scene-tracks', 'day,../x'], '--scene-tracks needs track names'],
+    [['a.webm', '--scenes', '30', '--scene-tracks', 'day,day'], 'must change the track'],
   ])('rejects %j', (argv, message) => {
     expect(() => parseArguments(argv)).toThrow(message)
   })
@@ -352,6 +361,181 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
     await writeFile(garbage, 'not audio')
 
     await expect(analyzeFile(garbage)).rejects.toThrow('ffmpeg exited with status')
+  })
+
+  describe('scene changes against the bundled tracks', () => {
+    const bundled = (path: string): Float32Array => {
+      const result = spawnSync(
+        'ffmpeg',
+        ['-v', 'error', '-i', fileURLToPath(new URL(`../audio/${path}.ogg`, import.meta.url)), '-f', 'f32le', '-ac', '1', '-ar', String(SAMPLE_RATE), 'pipe:1'],
+        { maxBuffer: 64 * 1024 * 1024 },
+      )
+      if (result.status !== 0) {
+        throw new Error(`ffmpeg could not decode ${path}: ${result.stderr.toString()}`)
+      }
+      return new Float32Array(new Uint8Array(result.stdout).buffer)
+    }
+    let day: Float32Array = new Float32Array(0)
+    let night: Float32Array = new Float32Array(0)
+    let rain: Float32Array = new Float32Array(0)
+    let swapped = ''
+    let kept = ''
+
+    const at = (track: Float32Array, frame: number): number => track[frame % track.length] ?? 0
+
+    /**
+     * 30 s under rain at its cue gain. Day music crossfades into `next` over the
+     * game's 2 s, starting at 16 s.
+     */
+    const underRain = (next: Float32Array): Float32Array =>
+      render(30, (timeSec) => {
+        const frame = Math.round(timeSec * SAMPLE_RATE)
+        const mix = Math.min(1, Math.max(0, (timeSec - 16) / 2))
+        return (1 - mix) * at(day, frame) + mix * at(next, frame) + 0.16 * at(rain, frame)
+      })
+
+    beforeAll(async () => {
+      day = bundled('music/day')
+      night = bundled('music/night')
+      rain = bundled('effects/generated/rainAmbient')
+      swapped = await encodeWebm('swapped', underRain(night))
+      kept = await encodeWebm('kept', underRain(day))
+    })
+
+    const judge = async (webm: string, sceneTimeSec: number, sceneTracks: ReadonlyArray<string>) => {
+      const report = await analyzeFile(webm, { sceneTimesSec: [sceneTimeSec], sceneTracks })
+      return report.sceneChanges[0]
+    }
+
+    it('passes a swap that starts just inside five seconds', async () => {
+      expect((await judge(swapped, 11.5, ['day', 'night']))?.pass).toBe(true)
+    })
+
+    it('passes the expected swap', async () => {
+      const change = await judge(swapped, 15, ['day', 'night'])
+
+      expect(change?.pass).toBe(true)
+      expect(change?.trackMatch?.before).toBeGreaterThan(0.9)
+      expect(change?.trackMatch?.after).toBeGreaterThan(0.9)
+    })
+
+    // The match window before 15 s is 12 to 15 s; 13.45 s puts the gap in its middle.
+    it.each([14.25, 13.45].flatMap((restartSec) => [0, 0.05, 0.1, 0.15].map((gapSec) => [restartSec, gapSec] as const)))(
+      'passes the expected swap when the first track restarts at %f s after a %f s gap', async (restartSec, gapSec) => {
+      const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
+      const webm = await encodeWebm(`restart-${String(restartSec)}-${String(gapSec)}`, render(30, (timeSec) => {
+        const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
+        const first = timeSec < restartSec
+          ? at(day, day.length - (frameAt(restartSec) - frameAt(timeSec)))
+          : timeSec < restartSec + gapSec ? 0 : at(day, frameAt(timeSec - restartSec - gapSec))
+        return (1 - mix) * first + mix * at(night, frameAt(timeSec))
+      }))
+      const change = await judge(webm, 15, ['day', 'night'])
+
+      expect(change?.pass).toBe(true)
+      expect(change?.trackMatch?.before).toBeGreaterThan(0.9)
+      expect((await judge(webm, 15, ['night', 'day']))?.pass).toBe(false)
+    })
+
+    // The window before 15 s starts at 12 s: these leave 10 ms of it before the gap, or 30 ms after.
+    it.each([['night', 12.01], ['creative', 14.87]])(
+      'passes the expected swap when %s restarts at %f s, leaving a sliver at one edge', async (name, restartSec) => {
+        const first = bundled(`music/${name}`)
+        const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
+        const webm = await encodeWebm(`sliver-${name}`, render(30, (timeSec) => {
+          const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
+          const playing = timeSec < restartSec
+            ? at(first, first.length - (frameAt(restartSec) - frameAt(timeSec)))
+            : timeSec < restartSec + 0.1 ? 0 : at(first, frameAt(timeSec - restartSec - 0.1))
+          // The reported level: a mono mix at 0.8 loses 3 dB in the upmix to stereo.
+          return 0.8 * Math.SQRT1_2 * ((1 - mix) * playing + mix * at(day, frameAt(timeSec)))
+        }))
+
+        const change = await judge(webm, 15, [name, 'day'])
+        expect(change?.trackMatch?.before).toBeGreaterThan(0.8)
+        expect(change?.pass).toBe(true)
+      })
+
+    it.each([
+      ['resumes 50 ms into the track', 'day', 0.05],
+      ['resumes as another track', 'night', 0],
+    ])('does not match the window when the restart %s', async (_, resumed, skipSec) => {
+      const restartSec = 13.45
+      const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
+      const next = resumed === 'day' ? day : night
+      const webm = await encodeWebm(`broken-restart-${resumed}`, render(30, (timeSec) => {
+        const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
+        const first = timeSec < restartSec
+          ? at(day, day.length - (frameAt(restartSec) - frameAt(timeSec)))
+          : timeSec < restartSec + 0.1 ? 0 : at(next, frameAt(timeSec - restartSec - 0.1 + skipSec))
+        return (1 - mix) * first + mix * at(night, frameAt(timeSec))
+      }))
+      const change = await judge(webm, 15, ['day', 'night'])
+
+      expect(change?.trackMatch?.before).toBeLessThan(0.8)
+      expect(change?.pass).toBe(false)
+    })
+
+    it('does not judge a window that gaps leave less than 2 s of', async () => {
+      const webm = await encodeWebm('choppy', render(30, (timeSec) =>
+        timeSec % 0.2 < 0.1 ? 0 : at(day, Math.round(timeSec * SAMPLE_RATE))))
+      const change = await judge(webm, 15, ['day', 'night'])
+
+      expect(change?.trackMatch?.before).toBe(0)
+      expect(change?.pass).toBe(false)
+    })
+
+    const names = ['cave', 'combat', 'creative', 'day', 'end', 'nether', 'night', 'title', 'underwater']
+    const pairs = names.flatMap((playing) =>
+      names.filter((expected) => expected !== playing).map((expected) => [playing, expected] as const))
+
+    it.each(pairs)('does not take %s, restarting inside the window, for %s', (playing, expected) => {
+      const track = bundled(`music/${playing}`)
+      const other = bundled(`music/${expected}`)
+      // Both match windows (0 to 3 s and 8 to 11 s) hold a 0.1 s restart gap in their middle.
+      const analyzer = createAnalyzer({ sceneTimesSec: [3], expectedTracks: [other, other] })
+      analyzer.push(render(11, (timeSec) => {
+        const sinceRestart = (timeSec % 8) - 1.45
+        if (sinceRestart >= 0 && sinceRestart < 0.1) {
+          return 0
+        }
+        const frame = Math.round((sinceRestart < 0 ? sinceRestart : sinceRestart - 0.1) * SAMPLE_RATE)
+        return at(track, frame < 0 ? track.length + frame : frame)
+      }))
+      const match = analyzer.finish().sceneChanges[0]?.trackMatch
+
+      expect(match?.before).toBeGreaterThan(0)
+      expect(match?.before).toBeLessThan(0.8)
+      expect(match?.after).toBeLessThan(0.8)
+    })
+
+    it('fails the reverse tracks', async () => {
+      expect((await judge(swapped, 15, ['night', 'day']))?.pass).toBe(false)
+    })
+
+    it('fails a recording that never switches, in either direction', async () => {
+      expect((await judge(kept, 15, ['day', 'night']))?.pass).toBe(false)
+      expect((await judge(kept, 15, ['night', 'day']))?.pass).toBe(false)
+    })
+
+    it('fails a swap that comes more than five seconds late', async () => {
+      expect((await judge(swapped, 10, ['day', 'night']))?.pass).toBe(false)
+    })
+
+    it('fails a swap that was over before the scene was observed', async () => {
+      expect((await judge(swapped, 20, ['day', 'night']))?.pass).toBe(false)
+    })
+
+    it.each([1, 28])('says why it cannot judge a scene time at %i s, too close to an end', async (sceneTimeSec) => {
+      const change = await judge(swapped, sceneTimeSec, ['day', 'night'])
+
+      expect(change?.pass).toBe(false)
+      expect(change?.unverifiable).toContain('does not cover')
+    })
+
+    it('rejects a track the package does not ship', async () => {
+      await expect(judge(swapped, 15, ['day', 'dusk'])).rejects.toThrow('dusk.ogg')
+    })
   })
 
   it('rejects a path that does not exist', async () => {
