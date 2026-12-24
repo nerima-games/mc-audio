@@ -419,10 +419,11 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       expect(change?.trackMatch?.after).toBeGreaterThan(0.9)
     })
 
-    it.each([0, 0.05, 0.1, 0.15])('passes the expected swap when the first track restarts after a %f s gap', async (gapSec) => {
-      const restartSec = 14.25
+    // The match window before 15 s is 12 to 15 s; 13.45 s puts the gap in its middle.
+    it.each([14.25, 13.45].flatMap((restartSec) => [0, 0.05, 0.1, 0.15].map((gapSec) => [restartSec, gapSec] as const)))(
+      'passes the expected swap when the first track restarts at %f s after a %f s gap', async (restartSec, gapSec) => {
       const frameAt = (timeSec: number): number => Math.round(timeSec * SAMPLE_RATE)
-      const webm = await encodeWebm(`restart-${String(gapSec * 1000)}`, render(30, (timeSec) => {
+      const webm = await encodeWebm(`restart-${String(restartSec)}-${String(gapSec)}`, render(30, (timeSec) => {
         const mix = Math.min(1, Math.max(0, (timeSec - 15) / 2))
         const first = timeSec < restartSec
           ? at(day, day.length - (frameAt(restartSec) - frameAt(timeSec)))
@@ -436,13 +437,37 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
       expect((await judge(webm, 15, ['night', 'day']))?.pass).toBe(false)
     })
 
-    it('does not judge a window that gaps leave no long stretch in', async () => {
+    it('does not judge a window that gaps leave less than 2 s of', async () => {
       const webm = await encodeWebm('choppy', render(30, (timeSec) =>
-        timeSec % 1 < 0.1 ? 0 : at(day, Math.round(timeSec * SAMPLE_RATE))))
+        timeSec % 0.2 < 0.1 ? 0 : at(day, Math.round(timeSec * SAMPLE_RATE))))
       const change = await judge(webm, 15, ['day', 'night'])
 
       expect(change?.trackMatch?.before).toBe(0)
       expect(change?.pass).toBe(false)
+    })
+
+    const names = ['cave', 'combat', 'creative', 'day', 'end', 'nether', 'night', 'title', 'underwater']
+    const pairs = names.flatMap((playing) =>
+      names.filter((expected) => expected !== playing).map((expected) => [playing, expected] as const))
+
+    it.each(pairs)('does not take %s, restarting inside the window, for %s', (playing, expected) => {
+      const track = bundled(`music/${playing}`)
+      const other = bundled(`music/${expected}`)
+      // Both match windows (0 to 3 s and 8 to 11 s) hold a 0.1 s restart gap in their middle.
+      const analyzer = createAnalyzer({ sceneTimesSec: [3], expectedTracks: [other, other] })
+      analyzer.push(render(11, (timeSec) => {
+        const sinceRestart = (timeSec % 8) - 1.45
+        if (sinceRestart >= 0 && sinceRestart < 0.1) {
+          return 0
+        }
+        const frame = Math.round((sinceRestart < 0 ? sinceRestart : sinceRestart - 0.1) * SAMPLE_RATE)
+        return at(track, frame < 0 ? track.length + frame : frame)
+      }))
+      const match = analyzer.finish().sceneChanges[0]?.trackMatch
+
+      expect(match?.before).toBeGreaterThan(0)
+      expect(match?.before).toBeLessThan(0.8)
+      expect(match?.after).toBeLessThan(0.8)
     })
 
     it('fails the reverse tracks', async () => {

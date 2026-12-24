@@ -50,15 +50,18 @@ const MATCH_DECIMATION = 6
 const MATCH_WINDOW_SEC = 3
 /**
  * The game restarts a finished track after a short gap, which a looped copy of
- * the track does not have. A match window is cut at digital silence this long,
- * and the longest stretch left is judged if it is at least `MATCH_MIN_SEC`.
+ * the track does not have. Digital silence this long is cut out of a match
+ * window and the rest is joined, which restores the looped order. What is left
+ * is judged if it is at least `MATCH_MIN_SEC`; shorter windows also match the
+ * wrong track.
  */
 const MATCH_GAP_SEC = 0.02
-const MATCH_MIN_SEC = 1.4
+const MATCH_MIN_SEC = 2
 /**
- * The game crossfades tracks over 2 s. A swap starting about 4.75 s after the
- * scene time is the latest that still reaches `TRACK_MATCH_MIN` in the match
- * window, so that is the effective limit under `SCENE_SWAP_WINDOW_SEC`.
+ * The game crossfades tracks over 2 s. A swap starting 4.5 s after the scene
+ * time still reaches `TRACK_MATCH_MIN` in the match window and one starting
+ * 4.75 s after it may not, which is the effective limit under
+ * `SCENE_SWAP_WINDOW_SEC`.
  */
 const MATCH_AFTER_START_SEC = SCENE_SWAP_WINDOW_SEC
 /** Normalized cross-correlation a window must reach to count as playing a track. */
@@ -417,19 +420,17 @@ const trackCorrelation = (window: Float64Array, track: Float64Array): number => 
   return best
 }
 
-/** The longest stretch of `samples` between gaps; empty when none is long enough to judge. */
-const longestAudibleStretch = (samples: Float32Array): Float32Array => {
+/** `samples` with every gap cut out; empty when too little is left to judge. */
+const withoutGaps = (samples: Float32Array): Float32Array => {
   const silentLevel = 10 ** (SILENCE_THRESHOLD_DBFS / 20)
   const gapSamples = Math.round(MATCH_GAP_SEC * SAMPLE_RATE)
+  const joined = new Float32Array(samples.length)
+  let length = 0
   let start = 0
   let quiet = 0
-  let bestStart = 0
-  let bestEnd = 0
   const keep = (end: number): void => {
-    if (end - start > bestEnd - bestStart) {
-      bestStart = start
-      bestEnd = end
-    }
+    joined.set(samples.subarray(start, end), length)
+    length += end - start
   }
   for (let index = 0; index < samples.length; index += 1) {
     if (Math.abs(samples[index] ?? 0) < silentLevel) {
@@ -443,7 +444,7 @@ const longestAudibleStretch = (samples: Float32Array): Float32Array => {
     }
   }
   keep(quiet >= gapSamples ? samples.length - quiet : samples.length)
-  return bestEnd - bestStart >= MATCH_MIN_SEC * SAMPLE_RATE ? samples.subarray(bestStart, bestEnd) : new Float32Array(0)
+  return length >= MATCH_MIN_SEC * SAMPLE_RATE ? joined.subarray(0, length) : new Float32Array(0)
 }
 
 /** Collects one span of the mono stream as it goes by. */
@@ -672,7 +673,7 @@ export const createAnalyzer = (options: AnalysisOptions = {}): Analyzer => {
     const score = (capture: Capture, track: Float64Array | undefined): number | null =>
       track === undefined || capture.filled < capture.samples.length
         ? null
-        : round(trackCorrelation(decimate(longestAudibleStretch(capture.samples)), track), 3)
+        : round(trackCorrelation(decimate(withoutGaps(capture.samples)), track), 3)
     const sceneChanges = sceneTimesSec.map((sceneTimeSec, index): SceneChange => {
       const swapAtSec = peaks.find((time) => time >= sceneTimeSec && time <= sceneTimeSec + SCENE_SWAP_WINDOW_SEC) ?? null
       const capture = captures[index]
