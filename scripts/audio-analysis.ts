@@ -360,14 +360,14 @@ const decimate = (samples: Float32Array): Float64Array => {
 
 /**
  * Highest absolute normalized cross-correlation of `window` against every offset
- * of the looped `track`; 0 when either side is flat. With a `seam`, the track
- * may also skip up to `MATCH_SEAM_MAX_SEC` at that window index.
+ * of the looped `track`; 0 when either side is flat. With a `seam`, the two
+ * sides are normalized on their own and the lower one counts, so that a quiet
+ * side has to match as well as a loud one, and the track may skip up to
+ * `MATCH_SEAM_MAX_SEC` between them.
  */
 const trackCorrelation = (window: Float64Array, track: Float64Array, seam: number | null): number => {
-  const length = window.length
-  const head = seam ?? length
   const maxSkip = seam === null ? 0 : Math.round((MATCH_SEAM_MAX_SEC * SAMPLE_RATE) / MATCH_DECIMATION)
-  const span = track.length + length - 1
+  const span = track.length + window.length - 1
   let size = 1
   while (size < span) {
     size *= 2
@@ -378,24 +378,33 @@ const trackCorrelation = (window: Float64Array, track: Float64Array, seam: numbe
     cos[index] = Math.cos((2 * Math.PI * index) / size)
     sin[index] = -Math.sin((2 * Math.PI * index) / size)
   }
-  let windowSum = 0
-  for (const value of window) {
-    windowSum += value
-  }
-  const centered = window.map((value) => value - windowSum / length)
-  const windowNorm = Math.sqrt(dot(centered, centered))
-
   const loopRe = new Float64Array(size)
   const loopIm = new Float64Array(size)
   for (let index = 0; index < span; index += 1) {
     loopRe[index] = track[index % track.length] ?? 0
   }
   fft(loopRe, loopIm, cos, sin)
-  /** Sum of `part` times the looped track at each offset. */
-  const slide = (part: Float64Array): Float64Array => {
+
+  const sums = new Float64Array(track.length + window.length + maxSkip)
+  const squares = new Float64Array(sums.length)
+  for (let index = 1; index < sums.length; index += 1) {
+    const value = track[(index - 1) % track.length] ?? 0
+    sums[index] = (sums[index - 1] ?? 0) + value
+    squares[index] = (squares[index - 1] ?? 0) + value * value
+  }
+
+  /** The correlation of `part` with the looped track starting at `from`. */
+  const correlator = (part: Float64Array): ((from: number) => number) => {
+    const length = part.length
+    let partSum = 0
+    for (const value of part) {
+      partSum += value
+    }
+    const centered = part.map((value) => value - partSum / length)
+    const norm = Math.sqrt(dot(centered, centered))
     const partRe = new Float64Array(size)
     const partIm = new Float64Array(size)
-    partRe.set(part)
+    partRe.set(centered)
     fft(partRe, partIm, cos, sin)
     // Inverse transform of loop x conj(part), taken as the conjugate of a forward one.
     const productRe = new Float64Array(size)
@@ -409,30 +418,24 @@ const trackCorrelation = (window: Float64Array, track: Float64Array, seam: numbe
       productIm[index] = a * d - b * c
     }
     fft(productRe, productIm, cos, sin)
-    return productRe.subarray(0, track.length).map((value) => value / size)
-  }
-  const headProducts = slide(centered.subarray(0, head))
-  const tailProducts = head < length ? slide(centered.subarray(head)) : new Float64Array(track.length)
 
-  const sums = new Float64Array(track.length + length + maxSkip)
-  const squares = new Float64Array(sums.length)
-  for (let index = 1; index < sums.length; index += 1) {
-    const value = track[(index - 1) % track.length] ?? 0
-    sums[index] = (sums[index - 1] ?? 0) + value
-    squares[index] = (squares[index - 1] ?? 0) + value * value
+    return (from) => {
+      const offset = from % track.length
+      const sum = (sums[offset + length] ?? 0) - (sums[offset] ?? 0)
+      const energy = (squares[offset + length] ?? 0) - (squares[offset] ?? 0) - (sum * sum) / length
+      return energy > 1e-9 && norm > 0 ? Math.abs(productRe[offset] ?? 0) / size / (Math.sqrt(energy) * norm) : 0
+    }
   }
-  const between = (prefix: Float64Array, from: number, to: number): number => (prefix[to] ?? 0) - (prefix[from] ?? 0)
 
+  const head = correlator(window.subarray(0, seam ?? window.length))
+  const tail = seam === null ? null : correlator(window.subarray(seam))
   let best = 0
   for (let skip = 0; skip <= maxSkip; skip += 1) {
     for (let offset = 0; offset < track.length; offset += 1) {
-      const tailFrom = offset + head + skip
-      const tailTo = tailFrom + length - head
-      const sum = between(sums, offset, offset + head) + between(sums, tailFrom, tailTo)
-      const energy = between(squares, offset, offset + head) + between(squares, tailFrom, tailTo) - (sum * sum) / length
-      if (energy > 1e-9 && windowNorm > 0) {
-        const product = (headProducts[offset] ?? 0) + (tailProducts[tailFrom % track.length] ?? 0)
-        best = Math.max(best, Math.abs(product) / (Math.sqrt(energy) * windowNorm))
+      const first = head(offset)
+      // The lower side cannot beat `best` once the first one does not.
+      if (first > best) {
+        best = tail === null ? first : Math.max(best, Math.min(first, tail(offset + (seam ?? 0) + skip)))
       }
     }
   }
