@@ -447,10 +447,13 @@ describe('decoding a WebM/Opus recording through ffmpeg', () => {
           const playing = timeSec < restartSec
             ? at(first, first.length - (frameAt(restartSec) - frameAt(timeSec)))
             : timeSec < restartSec + 0.1 ? 0 : at(first, frameAt(timeSec - restartSec - 0.1))
-          return 0.8 * ((1 - mix) * playing + mix * at(day, frameAt(timeSec)))
+          // The reported level: a mono mix at 0.8 loses 3 dB in the upmix to stereo.
+          return 0.8 * Math.SQRT1_2 * ((1 - mix) * playing + mix * at(day, frameAt(timeSec)))
         }))
 
-        expect((await judge(webm, 15, [name, 'day']))?.pass).toBe(true)
+        const change = await judge(webm, 15, [name, 'day'])
+        expect(change?.trackMatch?.before).toBeGreaterThan(0.8)
+        expect(change?.pass).toBe(true)
       })
 
     it.each([
