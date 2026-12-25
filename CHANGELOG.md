@@ -1,5 +1,11 @@
 # @nerima-games/mc-audio
 
+## 0.10.0
+
+### Minor Changes
+
+- Add the `caveAmbient` cue with its own generated recording and the caption "Eerie noise". `mapAudioEvent` returns it for `{ kind: 'ambient', layer: 'cave' }`.
+
 ## 0.9.0
 
 ### Minor Changes
