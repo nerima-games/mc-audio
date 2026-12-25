@@ -147,7 +147,7 @@ Cue files are marked for preload and start loading when the backend first create
 
 Cue playback waits up to `DEFAULT_EFFECT_SAMPLE_LOAD_TIMEOUT_MS` (250 ms). This short budget lets a slow cue use its synthesized fallback promptly instead of queuing a stale footstep or other event. It ends only that event's wait, so a shared load can continue and warm the cache for a future event. Shared cue loads can continue up to `DEFAULT_SAMPLE_LOAD_TIMEOUT_MS` (15,000 ms), allowing startup preloads to warm assets for later events. This is also the total operation limit for music and other sample-manifest entries. Set `effectSampleLoadTimeoutMs` or `sampleLoadTimeoutMs` with `AudioTimeoutMs(value)` to configure the two limits independently. Zero expires immediately. The full `sampleLoadTimeoutMs` limit covers the complete operation, including a streamed preload attempt followed by a decoded-file fallback. Invalid negative or non-finite values from untyped callers appear as `invalid-timeout` failures instead of using the default. Rejected reads, failed decodes, and timeouts appear by file in `backend.report.sampleLoadFailures`; cue-specific entries also appear in `audioAssetFailures`. A Promise-based host can evaluate the report with `Effect.runPromise(backend.report)`.
 
-The registered cue IDs are `blockBreak`, `blockPlace`, `playerHurt`, `entityHit`, `mobHurt`, `mobDeath`, `enchant`, `inventoryOpen`, `itemPickup`, `inventoryClose`, `footstepDefault`, `footstepGrass`, `footstepStone`, `footstepWood`, `rainAmbient`, `thunderClap`, `levelUp`, and `achievementUnlock`. The source of truth is [`src/data/cue-definitions.ts`](../src/data/cue-definitions.ts).
+The registered cue IDs are `blockBreak`, `blockPlace`, `playerHurt`, `entityHit`, `mobHurt`, `mobDeath`, `enchant`, `inventoryOpen`, `itemPickup`, `inventoryClose`, `footstepDefault`, `footstepGrass`, `footstepStone`, `footstepWood`, `rainAmbient`, `thunderClap`, `levelUp`, `achievementUnlock`, and `caveAmbient`. The source of truth is [`src/data/cue-definitions.ts`](../src/data/cue-definitions.ts).
 
 `mapAudioEvent` maps the host event kinds as follows:
 
@@ -162,6 +162,7 @@ The registered cue IDs are `blockBreak`, `blockPlace`, `playerHurt`, `entityHit`
 | `mobDeath` | `mobDeath` | None |
 | `footstep` | Default: `footstepDefault`; grass: `footstepGrass`; stone: `footstepStone`; wood: `footstepWood` | Resolved by `surfaceForBlockType` |
 | `ambient` with `layer: 'thunder'` | `thunderClap` | None |
+| `ambient` with `layer: 'cave'` | `caveAmbient` | None |
 | `ambient` with `layer: 'rain'` or no layer | `rainAmbient` | None |
 | `enchant` | `enchant` | None |
 | `inventoryOpen` | `inventoryOpen` | None |

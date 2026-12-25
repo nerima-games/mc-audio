@@ -12,7 +12,7 @@ export type AudioEvent =
   | { readonly kind: 'hurt'; readonly target: 'player' | 'mob' }
   | { readonly kind: 'mobDeath' }
   | { readonly kind: 'footstep'; readonly blockType: unknown }
-  | { readonly kind: 'ambient'; readonly layer?: 'rain' | 'thunder' }
+  | { readonly kind: 'ambient'; readonly layer?: 'rain' | 'thunder' | 'cave' }
   | { readonly kind: 'enchant' }
   | { readonly kind: 'inventoryOpen' }
   | { readonly kind: 'inventoryClose' }
@@ -114,6 +114,9 @@ export const mapAudioEvent = (event: AudioEvent): Result.Result<AudioEventMappin
     case 'ambient': {
       if (event.layer === 'thunder') {
         return Result.succeed({ cueId: cue('thunderClap') })
+      }
+      if (event.layer === 'cave') {
+        return Result.succeed({ cueId: cue('caveAmbient') })
       }
       return Result.succeed({ cueId: cue('rainAmbient') })
     }

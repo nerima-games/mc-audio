@@ -44,6 +44,21 @@
       "volume": 1
     }
   ],
+  "caveAmbient": [
+    {
+      "attribution": {
+        "generatorScript": "scripts/audio/generate-assets.mjs",
+        "licenseFile": "LICENSE",
+        "licenseName": "MIT License",
+        "licenseSpdx": "MIT",
+        "licenseUrl": "https://opensource.org/license/MIT",
+        "type": "generated"
+      },
+      "file": "audio/effects/generated/caveAmbient.ogg",
+      "pitchRange": { "maximum": 1, "minimum": 1 },
+      "volume": 1
+    }
+  ],
   "enchant": [
     {
       "attribution": {

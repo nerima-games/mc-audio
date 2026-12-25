@@ -134,6 +134,7 @@ const CUES = [
   { id: 'playerHurt', duration: 0.33, kind: 'impact', base: 132 },
   { id: 'rainAmbient', duration: 1.2, kind: 'rain', base: 600 },
   { id: 'thunderClap', duration: 1.4, kind: 'thunder', base: 55 },
+  { id: 'caveAmbient', duration: 2.8, kind: 'cave', base: 98 },
 ]
 
 const PROGRESSION = [0, 5, 3, 4, 0, 2, 5, 4, 0, 5, 3, 4, 0, 2, 5, 0]
@@ -260,6 +261,13 @@ const cueSample = ({ kind, base, duration, time, random }) => {
     const rumble = Math.sin(phase * (base + (noise * 3)) * time)
     const crack = Math.max(0, Math.sin(phase * 5.7 * time)) ** 34
     return (Math.exp(-time * 2.8) * ((noise * 0.38) + (rumble * 0.45) + (crack * 0.52)))
+  }
+  if (kind === 'cave') {
+    const swell = Math.sin((Math.PI * time) / duration) ** 2
+    const pitch = base * (1 - (0.12 * time / duration))
+    const beating = (Math.sin(phase * pitch * time) * 0.36) + (Math.sin(phase * pitch * 1.06 * time) * 0.3)
+    const overtones = (Math.sin(phase * pitch * 2.83 * time) * 0.2) + (Math.sin(phase * pitch * 4.24 * time) * 0.12)
+    return swell * (beating + overtones + (noise * 0.02))
   }
   return 0
 }
