@@ -1,5 +1,11 @@
 # @nerima-games/mc-audio
 
+## 0.9.0
+
+### Minor Changes
+
+- `mc-audio-analyze --scene-tracks` judges each scene change by correlating the recording with the bundled music tracks expected before and after it.
+
 ## 0.8.0
 
 ### Minor Changes
