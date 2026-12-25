@@ -29,6 +29,7 @@ const RAW_SOUND_CUE_IDS = [
   'thunderClap',
   'levelUp',
   'achievementUnlock',
+  'caveAmbient',
 ] as const
 
 type RawSoundCueId = (typeof RAW_SOUND_CUE_IDS)[number]
@@ -95,6 +96,9 @@ const BLOCK_BREAK_GAIN = 0.4
 const BLOCK_PLACE_FREQUENCY_HZ = 320
 const BLOCK_PLACE_DURATION_SECS = 0.05
 const BLOCK_PLACE_GAIN = 0.32
+const CAVE_AMBIENT_FREQUENCY_HZ = 98
+const CAVE_AMBIENT_DURATION_SECS = 2.8
+const CAVE_AMBIENT_GAIN = 0.3
 const ENCHANT_FREQUENCY_HZ = 660
 const ENCHANT_DURATION_SECS = 0.2
 const ENCHANT_GAIN = 0.34
@@ -145,6 +149,7 @@ export const CUE_DEFINITIONS: Readonly<Record<RawSoundCueId, CueDefinition>> = {
   achievementUnlock: cue({ audio: { baseGain: ACHIEVEMENT_UNLOCK_GAIN, durationSecs: ACHIEVEMENT_UNLOCK_DURATION_SECS, frequency: ACHIEVEMENT_UNLOCK_FREQUENCY_HZ }, caption: 'Achievement unlocked', spatial: false, wave: 'triangle' }),
   blockBreak: cue({ audio: { baseGain: BLOCK_BREAK_GAIN, durationSecs: BLOCK_BREAK_DURATION_SECS, frequency: BLOCK_BREAK_FREQUENCY_HZ }, caption: 'Block breaks', spatial: true, wave: 'square' }),
   blockPlace: cue({ audio: { baseGain: BLOCK_PLACE_GAIN, durationSecs: BLOCK_PLACE_DURATION_SECS, frequency: BLOCK_PLACE_FREQUENCY_HZ }, caption: 'Block placed', spatial: true, wave: 'triangle' }),
+  caveAmbient: cue({ audio: { baseGain: CAVE_AMBIENT_GAIN, durationSecs: CAVE_AMBIENT_DURATION_SECS, frequency: CAVE_AMBIENT_FREQUENCY_HZ }, caption: 'Eerie noise', spatial: false, wave: 'triangle' }),
   enchant: cue({ audio: { baseGain: ENCHANT_GAIN, durationSecs: ENCHANT_DURATION_SECS, frequency: ENCHANT_FREQUENCY_HZ }, caption: 'Item enchanted', spatial: false, wave: 'triangle' }),
   entityHit: cue({ audio: { baseGain: ENTITY_HIT_GAIN, durationSecs: ENTITY_HIT_DURATION_SECS, frequency: ENTITY_HIT_FREQUENCY_HZ }, caption: 'Attack lands', spatial: true, wave: 'square' }),
   footstepDefault: cue({ audio: { baseGain: FOOTSTEP_DEFAULT_GAIN, durationSecs: FOOTSTEP_DEFAULT_DURATION_SECS, frequency: FOOTSTEP_DEFAULT_FREQUENCY_HZ }, caption: 'Footsteps', spatial: true, wave: 'triangle' }),

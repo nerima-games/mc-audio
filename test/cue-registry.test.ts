@@ -29,6 +29,7 @@ const EXPECTED_CUE_IDS = [
   'thunderClap',
   'levelUp',
   'achievementUnlock',
+  'caveAmbient',
 ] as const
 
 describe('sound cue contract', () => {

@@ -26,7 +26,9 @@ describe('audio event map', () => {
       [ { kind: 'hurt', target: 'mob' }, 'mobHurt' ],
       [ { kind: 'mobDeath' }, 'mobDeath' ],
       [ { kind: 'ambient' }, 'rainAmbient' ],
+      [ { kind: 'ambient', layer: 'rain' }, 'rainAmbient' ],
       [ { kind: 'ambient', layer: 'thunder' }, 'thunderClap' ],
+      [ { kind: 'ambient', layer: 'cave' }, 'caveAmbient' ],
     ] as const
 
     for (const [event, cueId] of cues) {

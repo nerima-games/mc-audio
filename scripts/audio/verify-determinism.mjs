@@ -8,7 +8,7 @@ const generatorPath = fileURLToPath(new URL('./generate-assets.mjs', import.meta
 const root = await mkdtemp(join(tmpdir(), 'mc-audio-determinism-'))
 const outputRoots = [join(root, 'first'), join(root, 'second')]
 const seed = '482712'
-const expectedCueCount = 18
+const expectedCueCount = 19
 const expectedMusicCount = 9
 const metadataPath = 'audio/music/metadata.json'
 

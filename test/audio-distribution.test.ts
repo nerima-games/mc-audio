@@ -13,7 +13,7 @@ import {
   musicScenePlaylistSampleManifest,
 } from '../src/domain/music-scene-playlist.js'
 import { SOUND_CUE_IDS } from '../src/domain/cue.js'
-import { renderAudioCredits } from '../scripts/audio/generate-credits.js'
+import { D6_EXCEPTION_FILES, renderAudioCredits } from '../scripts/audio/generate-credits.js'
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const manifestPath = (file: string): string => resolve(projectRoot, file)
@@ -121,6 +121,14 @@ describe('distributed audio assets', () => {
 
     const credits = await readFile(manifestPath('audio/CREDITS.md'), 'utf8')
     expect(credits).toBe(renderAudioCredits({ effects, music }))
+  })
+
+  it('generates no effect outside the approved exception to D6', async () => {
+    const effects = Result.getOrThrow(decodeAudioAssetManifest(await readJson('audio/effects/manifest.json')))
+    const generated = Object.values(effects).flatMap((variants) => variants ?? [])
+      .filter((variant) => variant.attribution.type === 'generated')
+      .map((variant) => variant.file)
+    expect([...new Set(generated)].sort()).toEqual(D6_EXCEPTION_FILES)
   })
 
   it('records the generation settings for every music scene', async () => {
