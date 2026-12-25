@@ -14,6 +14,29 @@ type AudioCreditsInput = {
   readonly music: MusicScenePlaylistManifest
 }
 
+/** The generated effects the operator allowed as an exception to D6; it covers no other file. */
+export const D6_EXCEPTION_FILES: ReadonlyArray<string> = [
+  'audio/effects/generated/achievementUnlock.ogg',
+  'audio/effects/generated/blockBreak.ogg',
+  'audio/effects/generated/blockPlace.ogg',
+  'audio/effects/generated/caveAmbient.ogg',
+  'audio/effects/generated/enchant.ogg',
+  'audio/effects/generated/entityHit.ogg',
+  'audio/effects/generated/footstepDefault.ogg',
+  'audio/effects/generated/footstepGrass.ogg',
+  'audio/effects/generated/footstepStone.ogg',
+  'audio/effects/generated/footstepWood.ogg',
+  'audio/effects/generated/inventoryClose.ogg',
+  'audio/effects/generated/inventoryOpen.ogg',
+  'audio/effects/generated/itemPickup.ogg',
+  'audio/effects/generated/levelUp.ogg',
+  'audio/effects/generated/mobDeath.ogg',
+  'audio/effects/generated/mobHurt.ogg',
+  'audio/effects/generated/playerHurt.ogg',
+  'audio/effects/generated/rainAmbient.ogg',
+  'audio/effects/generated/thunderClap.ogg',
+]
+
 const attributionKey = (attribution: AudioAssetAttribution): string => {
   if (attribution.type === 'external') {
     return JSON.stringify([
@@ -93,6 +116,12 @@ export const renderAudioCredits = (input: AudioCreditsInput): string => {
     '| Source | License | Files |',
     '|---|---|---|',
     ...rows,
+    '',
+    '## Exception to D6',
+    '',
+    `Project decision D6 asks for CC0 or CC BY sound effects and ambience. The operator allowed these ${String(D6_EXCEPTION_FILES.length)} generated MIT files as an exception to D6 on 2026-12-26 at 01:43 JST. The exception covers no other file.`,
+    '',
+    ...D6_EXCEPTION_FILES.map((file) => `- \`${file}\``),
     '',
   ].join('\n')
 }
