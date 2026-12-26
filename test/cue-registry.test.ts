@@ -6,7 +6,7 @@ import { PositionAxis } from '@nerima-games/mc-kernel/domain/coordinates'
 import { AudioBackendPort, makeRecordingBackend } from '../src/domain/backend-port'
 import { CaptionStream } from '../src/domain/caption'
 import { SOUND_CUE_IDS, SoundCueId, cueDefinition, isSoundCueId } from '../src/domain/cue'
-import { makeSoundCueService } from '../src/domain/engine'
+import { makeSoundCueService, planCue } from '../src/domain/engine'
 import { footstepCueFor } from '../src/domain/footstep'
 import { DEFAULT_VOLUME_SETTINGS } from '../src/domain/volume'
 
@@ -53,6 +53,37 @@ describe('sound cue contract', () => {
     const result = SoundCueId.result(unknownId)
 
     expect(Result.isFailure(result)).toBe(true)
+  })
+
+  it('keeps in the centre only the cues that Java plays at the player or without a place', () => {
+    expect(SOUND_CUE_IDS.filter((cueId) => !cueDefinition(cueId).spatial)).toStrictEqual([
+      'playerHurt',
+      'inventoryOpen',
+      'itemPickup',
+      'inventoryClose',
+      // The weather controller pans these two itself.
+      'rainAmbient',
+      'thunderClap',
+      'levelUp',
+      'achievementUnlock',
+    ])
+  })
+
+  it.each([
+    { cue: 'caveAmbient', x: -6, pan: -0.5 },
+    { cue: 'caveAmbient', x: 6, pan: 0.5 },
+    { cue: 'enchant', x: -6, pan: -0.5 },
+    { cue: 'enchant', x: 6, pan: 0.5 },
+  ] as const)('hears $cue from x = $x at pan $pan, in the tone and in the caption', ({ cue, x, pan }) => {
+    const { caption, tone } = planCue(SoundCueId(cue), {
+      availability: 'ready',
+      enabled: true,
+      listener: { x: PositionAxis(0), y: PositionAxis(64), z: PositionAxis(0) },
+      settings: DEFAULT_VOLUME_SETTINGS,
+    }, { position: { x: PositionAxis(x), y: PositionAxis(64), z: PositionAxis(0) } })
+
+    expect(tone?.pan).toBe(pan)
+    expect(caption?.pan).toBe(pan)
   })
 
   it.effect('routes every registered cue through the sound service to the backend', () =>
