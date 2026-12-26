@@ -1,5 +1,11 @@
 # @nerima-games/mc-audio
 
+## 0.10.1
+
+### Patch Changes
+
+- [#79](https://github.com/nerima-games/mc-audio/pull/79) [`e325134`](https://github.com/nerima-games/mc-audio/commit/e325134fb0ed8630c6f46e9b947f1916ab86e10b) Thanks [@takeokunn](https://github.com/takeokunn)! - Play the `caveAmbient` and `enchant` cues from where they happen. Both ignored the `position` passed to `play` and came from the centre at full volume. They now pan and fade with distance like the block and mob cues, and their captions carry the direction. Without a `position` they still play in the centre.
+
 ## 0.10.0
 
 ### Minor Changes
